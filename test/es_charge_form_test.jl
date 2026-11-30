@@ -144,6 +144,54 @@ end
         @test maximum(abs, bslLD._es_project(bslLD.moments_at(el, grid, 0.0)[1] .+ n0 .+ Pφ, g)) /
               maximum(abs, Pφ) < 1e-6
     end
+    @testset "FullDK v∥ filter: no recurrence, density and early times unchanged" begin
+        vm = 4.0
+        grid = bslLD.Grid([0.0, 0.0, 0.0, -vm, -vm, -vm], [4.0, 4.0, 2π, vm, vm, vm], [4, 4, 8, 4, 4, 4], 3, 1.0, 3)
+        z = collect(grid.xaxes[3])
+        n = [1 + 0.1 * cos(z[k]) for i in 1:4, j in 1:4, k in 1:8]
+        mk(vf) = bslLD.Species(bslLD.FullDK(grid, n; T_e = 1.0, Nv = 31, vmax = 6, vfilter = vf); q = -1.0, m = 1.0)
+        a, b = mk(nothing), mk((36, 36))
+        dv = getfield(a, :model).grid.delta[4]
+        TR = 2π / dv                                     # recurrence time at k_z = 1
+        amp(sp) = (d = bslLD.moments_at(sp, grid, 0.0)[1]; maximum(abs, d .- sum(d) / length(d)))
+        N0, A0 = sum(bslLD.moments_at(a, grid, 0.0)[1]), amp(a)
+        dt = 0.2                                          # push_free!(…, 2) streams over dt/2
+        steps(t) = round(Int, t / (dt / 2))
+        for _ in 1:steps(3.0)
+            bslLD.push_free!(a, grid, dt, 2); bslLD.push_free!(b, grid, dt, 2)
+        end
+        # early (filament at |k_v| ≈ 0.4 k_v,max): the density as without the filter (f itself differs at 2e-6: the tail
+        # of its broad v∥ spectrum on this coarse grid reaches the filter's roll-off)
+        dn = maximum(abs, bslLD.moments_at(a, grid, 0.0)[1] .- bslLD.moments_at(b, grid, 0.0)[1]) / A0
+        @test dn < 1e-5                                   # 7.6e-7
+        for _ in steps(3.0)+1:steps(TR)
+            bslLD.push_free!(a, grid, dt, 2); bslLD.push_free!(b, grid, dt, 2)
+        end
+        @test amp(a) > 0.5A0                              # the unfiltered density recurs
+        @test amp(b) < 1e-3A0                             # the filtered one does not
+        @test sum(bslLD.moments_at(b, grid, 0.0)[1]) ≈ N0 rtol = 1e-12
+    end
+
+    @testset "FullDK k_y filter: exact damping per k_y, y average kept" begin
+        vm = 4.0
+        grid = bslLD.Grid([0.0, 0.0, 0.0, -vm, -vm, -vm], [4.0, 2π, 2π, vm, vm, vm], [4, 8, 4, 4, 4, 4], 3, 1.0, 3)
+        y = collect(grid.xaxes[2])
+        n = [1 + 0.1 * cos(y[j]) + 0.05 * sin(3y[j]) for i in 1:4, j in 1:8, k in 1:4]   # k_y = 1, 3 (L_y = 2π)
+        mk(kf) = bslLD.Species(bslLD.FullDK(grid, n; T_e = 1.0, Nv = 15, kyfilter = kf); q = -1.0, m = 1.0)
+        ν, kc, nn, dt = 1.0, 2.0, 2, 0.1
+        a, b = mk(nothing), mk((ν, kc, nn))
+        bslLD.push_free!(a, grid, dt, 2); bslLD.push_free!(b, grid, dt, 2)
+        da, db = bslLD.moments_at(a, grid, 0.0)[1], bslLD.moments_at(b, grid, 0.0)[1]
+        mode(d, m) = sum(d[1, :, 1] .* cis.(-m .* y)) / length(y)
+        @test mode(db, 0) ≈ mode(da, 0) rtol = 1e-13                                 # y average exact
+        for m in (1, 3)
+            @test abs(mode(db, m) / mode(da, m) - exp(-ν * dt * (m / kc)^(2nn))) < 1e-12
+        end
+        bslLD.push_free!(b, grid, dt, 1)                                                # first half: no filter
+        @test bslLD.moments_at(b, grid, 0.0)[1] ≈ db rtol = 1e-13
+        @test_throws ArgumentError bslLD.FullDK(grid, n; T_e = 1.0, kyfilter = (1.0, 0.0, 2))
+    end
+
     @testset "C step at k_z ≠ 0: half kick, E×B, half kick is second order" begin
         # Frozen φ(x, y, z): the parallel kick and the E×B push do not commute (commutator = E×B advection of
         # E∥). Local error of one C step against 64 sub-steps: Δt³ for _push_stage!, Δt² for kick-then-push.

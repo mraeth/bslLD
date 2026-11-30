@@ -130,5 +130,6 @@ include("kinetics/exbBracketCart.jl")
 include("sources.jl")
 include("maxwell/dk_full.jl")
 include("maxwell/es_charge_form.jl")
+include("maxwell/es_moment_predictor.jl")
 
 end # module bslLD

@@ -42,7 +42,8 @@
 
 """
     ESChargeForm(; w = 1, implicit_drift = true, background = nothing, variable_coefficients = false,
-                 krylov = true, rtol = 1e-10, parallel_streaming = true, x_boundary = :periodic, anderson = 0)
+                 krylov = true, rtol = 1e-10, parallel_streaming = true, x_boundary = :periodic, anderson = 0,
+                 ion_response = :push, ion_moment_order = 3, ion_jacobian = true, precondition_every = 1)
 
 Electrostatic quasineutral charge-form solve with the polarisation density (weight `w`) of the single
 drift species and an x1-dependent profile. `implicit_drift` puts the E×B response of the drift
@@ -54,7 +55,14 @@ correction with the averaged operator per correction instead); otherwise their a
 `parallel_streaming`: the drift species' response in the stage operator includes its parallel streaming over
 the second half step (the factor G(k∥)). `x_boundary`: `:periodic`, or `:dirichlet` for walls on the first and last
 x1 node (the `Mirror()` grid, Δx = L/(N−1)) with φ = 0 there. `anderson`: depth m of the Anderson acceleration of the
-corrections (0: plain corrections). See [`step_es_charge_form!`](@ref).
+corrections (0: plain corrections). `ion_response`: `:push` measures the charge of the kinetic species by a trial push,
+`:moments` predicts their density from velocity moments of f^* up to `ion_moment_order` (es_moment_predictor.jl; one
+push of the kinetic species per step, the final one). `ion_jacobian` (with `:moments` and `variable_coefficients`): the
+response of those species in the stage operator is the predictor's own linearisation at the current φ^m (a Newton step
+for them) instead of the n̄ model; the preconditioner keeps the n̄ model. `precondition_every` (with
+`variable_coefficients` and `krylov`, where the n̄ operators only precondition GMRES): rebuild them every that many steps
+and reuse them in between (cached in the solver; rebuilt when Δt, θ or the field size change). See
+[`step_es_charge_form!`](@ref).
 """
 Base.@kwdef struct ESChargeForm{BG}
     w::Float64 = 1.0
@@ -66,7 +74,23 @@ Base.@kwdef struct ESChargeForm{BG}
     parallel_streaming::Bool = true
     x_boundary::Symbol = :periodic
     anderson::Int = 0
+    ion_response::Symbol = :push
+    ion_moment_order::Int = 3
+    ion_jacobian::Bool = true
+    precondition_every::Int = 1
+    pcache::Base.RefValue{Any} = Ref{Any}(nothing)     # (key, W, age) of the reused preconditioner
+    function ESChargeForm{BG}(w, implicit_drift, background::BG, variable_coefficients, krylov, rtol,
+                              parallel_streaming, x_boundary, anderson, ion_response, ion_moment_order,
+                              ion_jacobian, precondition_every = 1, pcache = Ref{Any}(nothing)) where {BG}
+        ion_response in (:push, :moments) || throw(ArgumentError("ion_response must be :push or :moments"))
+        ion_moment_order >= 1 || throw(ArgumentError("ion_moment_order must be ≥ 1"))
+        precondition_every >= 1 || throw(ArgumentError("precondition_every must be ≥ 1"))
+        return new{BG}(w, implicit_drift, background, variable_coefficients, krylov, rtol, parallel_streaming,
+                       x_boundary, anderson, ion_response, ion_moment_order, ion_jacobian, precondition_every, pcache)
+    end
 end
+ESChargeForm(w, implicit_drift, background, args...) =
+    ESChargeForm{typeof(background)}(w, implicit_drift, background, args...)
 
 _to_host(a::Array) = a
 _to_host(a::AbstractArray) = Array(a)
@@ -169,8 +193,21 @@ end
 
 _es_geometry(grid::Grid, like::AbstractArray, solver::ESChargeForm) = _es_geometry(grid, like; solver.x_boundary)
 
-_es_fft(a, g::_ESGeometry) = fft(complex(a), 2:g.nx)
-_es_ifft(a, g::_ESGeometry) = real(ifft(a, 2:g.nx))
+# FFTs with plans cached per (direction, array type, size, dims): an unplanned transform makes a plan each call
+# (2 ms against 0.07 ms on the MI300A for a 76² × 4 field batch), and the stage solve does several per GMRES iteration.
+const _FFT_PLANS = Dict{Any,Any}()
+const _FFT_LOCK = ReentrantLock()
+function _planned_fft(a, dims, inverse::Bool = false)
+    a isa DenseArray || return inverse ? ifft(a, dims) : fft(a, dims)
+    key = (inverse, typeof(a), size(a), Tuple(dims))
+    p = lock(_FFT_LOCK) do
+        get!(() -> inverse ? plan_ifft(a, dims) : plan_fft(a, dims), _FFT_PLANS, key)
+    end
+    return p * a
+end
+
+_es_fft(a, g::_ESGeometry) = _planned_fft(complex(a), 2:g.nx)
+_es_ifft(a, g::_ESGeometry) = real(_planned_fft(a, 2:g.nx, true))
 _es_mean_x(a, g::_ESGeometry) = vec(sum(a; dims = 2:g.nx)) ./ prod(size(a)[2:g.nx])
 
 # ∂/∂x1 by the differentiation matrix for an input of x1-parity s (−1: φ, 1: densities; only relevant with walls):
@@ -268,6 +305,8 @@ function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, 
     DnDd = De * (ns[d] .* D)
     Nd = _es_diag(ns[d])
     modes = vec(g.k)
+    # G(k3) depends on k3 only (one value per x3 Fourier index, not per mode)
+    Gs = Dict(k3 => _streaming_factor(_drift_species(species), k3, dt, solver) for k3 in unique(last.(modes)))
     A = zeros(ComplexF64, N1, N1, length(modes))
     P = zeros(ComplexF64, N1, N1, length(modes))
     Threads.@threads for m in eachindex(modes)
@@ -275,7 +314,7 @@ function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, 
         Am = view(A, :, :, m)
         for p in parts
             if is_drift(p.sp)
-                G = _streaming_factor(p.sp, k3, dt, solver)
+                G = Gs[k3]
                 Am .+= G .* ((p.c * -k3^2) .* p.N)                         # G scales the rows (x1)
                 p.ex === nothing || (p.dealiased && abs(k2) * L2 / 2π > N2 / 3 - 1e-9) ||
                     (Am .+= G .* ((p.sp.q * dt / grid.b0 * im * k2) .* p.ex))
@@ -483,7 +522,8 @@ _es_dealias(a, g::_ESGeometry, s) =
     g.wall ? _x1_restrict(exb_dealias!(_x1_extend(a, s)), size(a, 1)) : exb_dealias!(copy(a))
 
 # A and P of the module header with the predictor densities n(x), as functions on real arrays (on the backend
-# of the geometry). The drift species' response is filtered by G(k∥) along x3.
+# of the geometry). The drift species' response is filtered by G(k∥) along x3. `A(φ, lin)`: `lin` per species nothing or
+# a linear map δφ ↦ δn (the moment predictor's Jacobian) that replaces the model response of that species.
 function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, phase)
     ns = [_species_density(sp, grid, _stage_phase(sp, grid, dt, phase)) for sp in species]
     nd = ns[findfirst(is_drift, collect(species))]
@@ -495,11 +535,13 @@ function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry,
     end
     stream(y, Gs) = Gs === nothing ? y : _es_ifft(Gs .* _es_fft(y, g), g)
     kpad = any(_exb_padded, species) ? _es_pad_k(g, grid) : nothing
-    function A(φ)
+    function A(φ, lin = nothing)
         y = zero(φ)
-        for (sp, n, Gs) in zip(species, ns, G)
+        for (i, (sp, n, Gs)) in enumerate(zip(species, ns, G))
             c = dt^2 / 2 * sp.q^2 / sp.m
-            if is_drift(sp)
+            if lin !== nothing && lin[i] !== nothing
+                y .+= sp.q .* lin[i](φ)
+            elseif is_drift(sp)
                 yd = c .* _es_par(n, φ, g)
                 solver.implicit_drift && (yd .+= sp.q * dt / grid.b0 .* (_exb_dealiased(sp) ?
                     _es_dealias(_es_exb(_es_dealias(n, g, 1), _es_dealias(φ, g, -1), g), g, 1) :
@@ -585,9 +627,14 @@ function _push_stage!(sp::FullDKSpecies, E, φ, grid, dt; phase)
     push_field!(sp, E, grid, dt / 2; phase)
 end
 
-function _es_trial_rho(species, saved, φ, E, grid, dt, phase)
+# `pred`: per species a moment predictor (its charge from the moments, no push; es_moment_predictor.jl) or nothing.
+function _es_trial_rho(species, saved, φ, E, grid, dt, phase; pred = nothing, g = nothing)
     ρ = zero(φ)
     for (i, sp) in enumerate(species)
+        if pred !== nothing && pred[i] !== nothing
+            ρ .+= sp.q .* _predict_density(pred[i], E, g)
+            continue
+        end
         _push_stage!(sp, E, ScalarField(φ), grid, dt; phase)
         push_free!(sp, grid, dt, 2; phase)
         ρ .+= _charge_density(sp, grid, _end_phase(sp, grid, dt, phase))
@@ -626,13 +673,30 @@ function _anderson!(acc::_Anderson, φ, Gφ)
     return out
 end
 
+# The n̄ preconditioner of the GMRES stage solves, rebuilt every `solver.precondition_every` steps (and when Δt, θ or
+# the field size change) and reused in between: n̄(x1) changes slowly, and GMRES meets its tolerance with any
+# nonsingular preconditioner, at worst in more iterations.
+function _es_reused_preconditioner(species, grid, solver, g, dt, phase, θ, sz)
+    key = (dt, θ, sz)
+    c = solver.pcache[]
+    if c !== nothing && c.key == key && c.age < solver.precondition_every
+        solver.pcache[] = (key = key, W = c.W, age = c.age + 1)
+        return c.W
+    end
+    ops = _es_operators(species, grid, solver, g, dt, phase)
+    W = _es_inverses(ops.A .+ ops.P ./ θ, g)
+    solver.pcache[] = (key = key, W = W, age = 1)
+    return W
+end
+
 """
     step_es_charge_form!(species, sol, grid, solver::ESChargeForm, dt; phase = 0, damping_rate = 0,
                          corrections = 2, iters = nothing)
 
 One electrostatic X–C–X step: X(dt/2); stage potential φ^m from quasineutrality at t^{n+1} with
 φ^m = θφ^{n+1} + (1 − θ)φ^n, θ = 1/2 + κ dt (`damping_rate` κ), from `corrections` trial pushes (the
-first at φ^p = φ^n) continued by the model operator, optionally Anderson-accelerated (`solver.anderson`); C (kick,
+first at φ^p = φ^n; with `solver.ion_response = :moments` the kinetic species are predicted from their moments
+instead of pushed) continued by the model operator, optionally Anderson-accelerated (`solver.anderson`); C (kick,
 E×B; for FullDK half kick, E×B, half kick) with
 φ^m; X(dt/2); then φ^{n+1}
 from quasineutrality of the new state (`sol.phi`, `sol.E`). `sol.phi` must hold φ^n on entry
@@ -646,9 +710,14 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
     g = _es_geometry(grid, sol.phi.data, solver)
     foreach(sp -> push_free!(sp, grid, dt, 1; phase, B = sol.B), species)
-    ops = _es_operators(species, grid, solver, g, dt, phase)
-    W = _es_inverses(ops.A .+ ops.P ./ θ, g)
-    saved = map(_save, species)
+    if solver.variable_coefficients && solver.krylov && solver.precondition_every > 1
+        W = _es_reused_preconditioner(species, grid, solver, g, dt, phase, θ, size(sol.phi.data))
+    else
+        ops = _es_operators(species, grid, solver, g, dt, phase)
+        W = _es_inverses(ops.A .+ ops.P ./ θ, g)
+    end
+    pred = map(sp -> _moment_predictor(sp, grid, dt, phase, solver), species)
+    saved = map((sp, p) -> p === nothing ? _save(sp) : nothing, species, pred)
     φn = copy(sol.phi.data)
     φm = copy(φn)
     ρfix = _fixed_charge(solver, g)
@@ -657,9 +726,12 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
         A, P = _es_full_operators(species, grid, solver, g, dt, phase)
         Pφn = P(φn)
         for _ in 1:corrections
-            ρ = _es_trial_rho(species, saved, φm, es_field(φm, grid, g), grid, dt, phase) .+ ρfix
-            M(φ) = A(φ) .+ P(φ) ./ θ
-            rhs = -ρ .+ A(φm) .+ (1 - θ) / θ .* Pφn
+            Em = es_field(φm, grid, g)
+            ρ = _es_trial_rho(species, saved, φm, Em, grid, dt, phase; pred, g) .+ ρfix
+            lin = !solver.ion_jacobian ? nothing : map(p -> p === nothing ? nothing :
+                (J = _predict_density_jacobian(p, Em, g); φ -> J(es_field(φ, grid, g))), pred)
+            M(φ) = A(φ, lin) .+ P(φ) ./ θ
+            rhs = -ρ .+ A(φm, lin) .+ (1 - θ) / θ .* Pφn
             if solver.krylov
                 Gφ, it, _ = _es_krylov(M, rhs, W, g; solver.rtol)
                 iters === nothing || push!(iters, it)
@@ -672,7 +744,7 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
         Ad, Pd = _on(g.Dd, ops.A), _on(g.Dd, ops.P)
         Pφn = _es_batched_apply(Pd, _es_fft(φn, g))
         for _ in 1:corrections
-            ρ = _es_trial_rho(species, saved, φm, es_field(φm, grid, g), grid, dt, phase) .+ ρfix
+            ρ = _es_trial_rho(species, saved, φm, es_field(φm, grid, g), grid, dt, phase; pred, g) .+ ρfix
             rhs = -_es_fft(ρ, g) .+ _es_batched_apply(Ad, _es_fft(φm, g)) .+ (1 - θ) / θ .* Pφn
             φm = _anderson!(acc, φm, _es_ifft(_es_batched_apply(W, rhs), g))
         end

@@ -204,7 +204,7 @@ function exb_dealias!(a::AbstractArray{Float64})
     N1, N2 = size(a, 1), size(a, 2)
     keep(N) = abs.(fftfreq(N, N)) .< N / 3
     mask = copyto!(similar(a, N1, N2), Float64.(keep(N1) .* keep(N2)'))
-    a .= real(ifft(fft(a, 1:2) .* reshape(mask, N1, N2, ntuple(_ -> 1, ndims(a) - 2)...), 1:2))
+    a .= real(_planned_fft(_planned_fft(complex(a), 1:2) .* reshape(mask, N1, N2, ntuple(_ -> 1, ndims(a) - 2)...), 1:2, true))
     return a
 end
 
@@ -252,14 +252,14 @@ wavenumbers `k1`, `k2` (Nyquist zero) of the first two axes, evaluated with 3/2 
 """
 function exb_bracket_padded!(df::AbstractArray, f::AbstractArray, g::AbstractArray, k1, k2)
     N1, N2 = size(f, 1), size(f, 2)
-    M1, M2 = cld(3N1, 2), cld(3N2, 2)
+    M1, M2 = _pad_length(N1), _pad_length(N2)
     sc = (M1 * M2) / (N1 * N2)
     K1, K2 = reshape(k1, :, 1), reshape(k2, 1, :)
-    fh, gh = fft(complex(f), 1:2), fft(complex(g), 1:2)
-    up(â) = real(ifft(_pad12(â, M1, M2), 1:2)) .* sc
+    fh, gh = _planned_fft(complex(f), 1:2), _planned_fft(complex(g), 1:2)
+    up(â) = real(_planned_fft(_pad12(â, M1, M2), 1:2, true)) .* sc
     h = up(im .* K1 .* fh) .* up(im .* K2 .* gh)
     h .-= up(im .* K1 .* gh) .* up(im .* K2 .* fh)
-    df .= real(ifft(_trunc12(fft(complex(h), 1:2), N1, N2) ./ sc, 1:2))
+    df .= real(_planned_fft(_trunc12(_planned_fft(complex(h), 1:2), N1, N2) ./ sc, 1:2, true))
     return df
 end
 
@@ -275,6 +275,18 @@ struct PaddedBracketPlan{C,P,K}
     M::Tuple{Int,Int}
 end
 
+# Padded length for N modes: at least 3N/2 (no aliasing of the quadratic product), rounded up to an even 2^a 3^b 5^c, where
+# FFTs are fast: on the MI300A (rocFFT) the case's walled (225, 114) padded grid took 15–18 ms per transform, (240, 120)
+# 3–6 ms. Any M ≥ 3N/2 gives the same bracket to round-off.
+function _pad_length(N)
+    M = cld(3N, 2)
+    while !(iseven(M) && _smooth235(M))
+        M += 1
+    end
+    return M
+end
+_smooth235(n) = (for p in (2, 3, 5); while n % p == 0; n ÷= p; end; end; n == 1)
+
 const _pad_plan_cache = IdDict{Any,Any}()
 const _pad_plan_lock = ReentrantLock()
 
@@ -282,7 +294,7 @@ function _get_pad_plan(fdata::AbstractArray, grid::CartGrid)
     lock(_pad_plan_lock) do
         get!(_pad_plan_cache, fdata) do
             N1, N2 = size(fdata, 1), size(fdata, 2)
-            M = (cld(3N1, 2), cld(3N2, 2))
+            M = (_pad_length(N1), _pad_length(N2))
             fh = similar(fdata, ComplexF64)
             d1 = similar(fdata, ComplexF64, (M..., size(fdata)[3:end]...))
             d2 = similar(d1)
@@ -298,7 +310,14 @@ end
 
 Drop the cached padded-bracket buffers of the distribution array `f` (device memory).
 """
-release_pad_buffers!(f) = lock(() -> (delete!(_pad_plan_cache, f); nothing), _pad_plan_lock)
+release_pad_buffers!(f) = lock(() -> (delete!(_pad_plan_cache, f); delete!(_rk4_cache, f); nothing), _pad_plan_lock)
+
+# RK4 stage buffers (f0, k, acc) of exb_rk4! with dealias = :pad, cached per distribution array with the padded plan
+# (three copies of f per push otherwise allocated anew).
+const _rk4_cache = IdDict{Any,Any}()
+_rk4_buffers(f) = lock(_pad_plan_lock) do
+    get!(() -> (similar(f.data), _similar_distribution(f), similar(f.data)), _rk4_cache, f.data)
+end
 
 # z .= pad(â) without allocating (z zeroed first).
 function _pad12!(Z, â)
@@ -329,8 +348,8 @@ end
 function _padded_gradient(g, k1, k2, M)
     N1, N2 = size(g, 1), size(g, 2)
     sc = (M[1] * M[2]) / (N1 * N2)
-    gh = fft(complex(g), 1:2)
-    up(â) = real(ifft(_pad12(â, M...), 1:2)) .* sc
+    gh = _planned_fft(complex(g), 1:2)
+    up(â) = real(_planned_fft(_pad12(â, M...), 1:2, true)) .* sc
     return up(im .* reshape(k1, :, 1) .* gh), up(im .* reshape(k2, 1, :) .* gh)
 end
 
@@ -381,8 +400,8 @@ function exb_rk4!(
     dealias::Union{Bool,Symbol} = false,
 ) where {NX,NV,NXNV}
     mode = _exb_mode(dealias)
-    f0 = copy(f.data)
-    k = _similar_distribution(f)
+    f0, k, acc = mode === :pad ? _rk4_buffers(f) : (similar(f.data), _similar_distribution(f), similar(f.data))
+    f0 .= f.data
     if mode === :pad
         NX >= 2 || throw(ArgumentError("the ExB bracket requires at least two spatial dimensions, got $NX"))
         grid.Bdir == 3 || throw(ArgumentError("the ExB bracket assumes B along x3, got grid.Bdir = $(grid.Bdir)"))
@@ -401,7 +420,7 @@ function exb_rk4!(
         rhs! = (k, f) -> exb_bracket!(k, f, phi, grid, plan)
     end
     rhs!(k, f)
-    acc = f0 .+ dt / 6 .* k.data
+    acc .= f0 .+ dt / 6 .* k.data
     for (c, w) in ((0.5, 1 / 3), (0.5, 1 / 3), (1.0, 1 / 6))
         f.data .= f0 .+ c * dt .* k.data
         rhs!(k, f)

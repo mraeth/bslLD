@@ -14,6 +14,7 @@ using bslLD
     include("exb_pad_test.jl")
     include("es_charge_form_test.jl")
     include("es_walls_test.jl")
+    include("es_moment_predictor_test.jl")
     include("gpu_test.jl")
     include("backend_test.jl")
 end

@@ -126,6 +126,7 @@ function _backend_cases()
     M ./= sum(M) * grid.delta[3]
     Nprof(X) = exp(0.05Lx / 2π * sin(2π * X / Lx))
     f = [Nprof(x[i] + v[b]) * M[a_] * M[b] * M[c] for i in 1:Nx, j in 1:Ny, a_ in eachindex(v), b in eachindex(v), c in eachindex(v)]
+    f1 = copy(f)                      # ScalarField wraps a host array without copying; the step changes it
     sf = bslLD.ScalarField(f)
     ions = bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf))
     ni = _host(bslLD.compute_density(ions.dist, grid).data)
@@ -142,6 +143,33 @@ function _backend_cases()
     out["step_es_charge_form φ"] = _host(sol.phi.data)
     out["step_es_charge_form Δf_i"] = Δ(ions.dist.data, fi0)
     out["step_es_charge_form Δf_e"] = Δ(F(el), fe0)
+
+    # The same step from the same state with the ions predicted from their moments (ion_response = :moments, order 5).
+    sf = bslLD.ScalarField(f1)
+    ions = bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf))
+    el = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, exb = :rk4, dealias = true); q = -1.0, m = μ)
+    sol = bslLD.FieldSolution(z3(), z3())
+    solver = bslLD.ESChargeForm(; variable_coefficients = true, ion_response = :moments, ion_moment_order = 5)
+    bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)
+    φm = bslLD.step_es_charge_form!((ions, el), sol, grid, solver, 0.05; damping_rate = 1.0, corrections = 2)
+    out["step_es_charge_form moments φm"] = _host(φm)
+    out["step_es_charge_form moments Δf_i"] = Δ(ions.dist.data, fi0)
+
+    # Moment predictor of walled ions (Lagrange(8), Mirror()): predicted density at a Dirichlet φ.
+    Nw = 17
+    gwi = bslLD.Grid([0.0, 0.0, -vm, -vm, -vm], [Nw * Lx / (Nw - 1), 100.0, vm, vm, vm], [Nw, Ny, Nv, Nv, Nv], 2, 1.0, 3)
+    xw = collect(gwi.xaxes[1])
+    fw = [Nprof(xw[i] + v[b]) * M[a_] * M[b] * M[c] for i in 1:Nw, j in 1:Ny, a_ in eachindex(v), b in eachindex(v), c in eachindex(v)]
+    sfw = bslLD.ScalarField(fw)
+    iw = bslLD.Species(1.0, 1.0, bslLD.Kinetic(bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sfw)}(sfw); x_boundary = :mirror))
+    φw = bslLD.backend_array([0.05 * sin(π * xw[i] / Lx) * cos(2π * y[j] / 100 + 0.2) + 0.02 * sin(2π * xw[i] / Lx) for i in 1:Nw, j in 1:Ny])
+    gw2 = bslLD._es_geometry(gwi, φw; x_boundary = :dirichlet)
+    bslLD.push_free!(iw, gwi, 0.25, 1; phase = 0.3)
+    Pw = bslLD._moment_predictor(iw, gwi, 0.25, 0.3, 3)
+    out["walls moment predictor n"] = _host(bslLD._predict_density(Pw, bslLD.es_field(φw, gwi, gw2), gw2))
+    Jw = bslLD._predict_density_jacobian(Pw, bslLD.es_field(φw, gwi, gw2), gw2)
+    δφw = bslLD.backend_array([0.03 * sin(π * xw[i] / Lx) * sin(4π * y[j] / 100 + 0.7) for i in 1:Nw, j in 1:Ny])
+    out["walls moment predictor Jacobian"] = _host(Jw(bslLD.es_field(δφw, gwi, gw2)))
     return out
 end
 
