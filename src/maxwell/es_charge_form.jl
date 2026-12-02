@@ -24,6 +24,9 @@
 # differentiation matrix), x2 (and x3, the parallel axis, if present) are Fourier axes, so A and P are
 # one dense x1-operator per (k2, k3). After the step φ^{n+1} solves quasineutrality of the new state.
 # `background` is a fixed charge density added to Σ q n (immobile ions: no species, no response in A).
+# `adiabatic = (n = n0(x1), T = T(x1))`: Boltzmann ions of charge 1 without a species, n_i = n0 (1 − φ/T) (pure Boltzmann:
+# also the zonal and the k⊥ = 0 parts respond). Imposed at t^{n+1} like the polarisation density, its response is a part of
+# P: P → P − diag(n0/T) in the stage solve, the final quasineutrality solve and their preconditioners; n0 is a fixed charge.
 # For a drift species with a 2/3-dealiased E×B push the E×B term of A is the linearisation of that push,
 # q dt P[(b̂×∇Pn̄)·∇Pφ]/b0; with the 3/2-padded push the variable-coefficient E×B term is the padded product (the n̄
 # operators keep the collocation form).
@@ -43,7 +46,8 @@
 """
     ESChargeForm(; w = 1, implicit_drift = true, background = nothing, variable_coefficients = false,
                  krylov = true, rtol = 1e-10, parallel_streaming = true, x_boundary = :periodic, anderson = 0,
-                 ion_response = :push, ion_moment_order = 3, ion_jacobian = true, precondition_every = 1)
+                 ion_response = :push, ion_moment_order = 3, ion_jacobian = true, precondition_every = 1,
+                 merge_free = false, adiabatic = nothing)
 
 Electrostatic quasineutral charge-form solve with the polarisation density (weight `w`) of the single
 drift species and an x1-dependent profile. `implicit_drift` puts the E×B response of the drift
@@ -61,8 +65,16 @@ push of the kinetic species per step, the final one). `ion_jacobian` (with `:mom
 response of those species in the stage operator is the predictor's own linearisation at the current φ^m (a Newton step
 for them) instead of the n̄ model; the preconditioner keeps the n̄ model. `precondition_every` (with
 `variable_coefficients` and `krylov`, where the n̄ operators only precondition GMRES): rebuild them every that many steps
-and reuse them in between (cached in the solver; rebuilt when Δt, θ or the field size change). See
-[`step_es_charge_form!`](@ref).
+and reuse them in between (cached in the solver; rebuilt when Δt, θ or the field size change); the same for the n̄
+polarisation preconditioner of the quasineutrality solve at the end of each step (`es_quasineutral_phi!`).
+`merge_free`: kinetic species with periodic x skip the separate X(dt/2) at the end of a step; it is merged with the
+X(dt/2) at the start of the next step into one fused free streaming (advectorFused.jl), and their density at t^{n+1} for
+the quasineutrality solve is reduced from the same transform. Between steps their f is then already advanced by the next
+X(dt/2): call [`es_sync_free!`](@ref) before reading it (moments, output, checkpoints); the next step then starts normally.
+If the next step's Δt or phase differ from the ones assumed, it undoes the advance itself. `adiabatic = (n = n0, T = T)`
+(vectors along x1, host): Boltzmann ions of charge 1 that are not a species, n_i = n0 (1 − φ/T) with the whole φ (pure
+Boltzmann; e.g. the ions of an ETG model): their response enters the polarisation operator, P → P − diag(n0/T), and n0 the
+fixed charge. See [`step_es_charge_form!`](@ref).
 """
 Base.@kwdef struct ESChargeForm{BG}
     w::Float64 = 1.0
@@ -79,14 +91,27 @@ Base.@kwdef struct ESChargeForm{BG}
     ion_jacobian::Bool = true
     precondition_every::Int = 1
     pcache::Base.RefValue{Any} = Ref{Any}(nothing)     # (key, W, age) of the reused preconditioner
+    qcache::Base.RefValue{Any} = Ref{Any}(nothing)     # (key, W, age) of the reused quasineutrality preconditioner
+    merge_free::Bool = false
+    fcache::Dict{UInt,Any} = Dict{UInt,Any}()           # species (objectid of f) → (dt, phase) of an X(dt/2) applied ahead
+    adiabatic::Any = nothing                            # nothing or (n = n0(x1), T = T(x1)): Boltzmann ions (host vectors)
     function ESChargeForm{BG}(w, implicit_drift, background::BG, variable_coefficients, krylov, rtol,
                               parallel_streaming, x_boundary, anderson, ion_response, ion_moment_order,
-                              ion_jacobian, precondition_every = 1, pcache = Ref{Any}(nothing)) where {BG}
+                              ion_jacobian, precondition_every = 1, pcache = Ref{Any}(nothing),
+                              qcache = Ref{Any}(nothing), merge_free = false,
+                              fcache = Dict{UInt,Any}(), adiabatic = nothing) where {BG}
         ion_response in (:push, :moments) || throw(ArgumentError("ion_response must be :push or :moments"))
         ion_moment_order >= 1 || throw(ArgumentError("ion_moment_order must be ≥ 1"))
         precondition_every >= 1 || throw(ArgumentError("precondition_every must be ≥ 1"))
+        if adiabatic !== nothing
+            (hasproperty(adiabatic, :n) && hasproperty(adiabatic, :T) && length(adiabatic.n) == length(adiabatic.T)) ||
+                throw(ArgumentError("adiabatic must be (n = n0, T = T), vectors along x1 of one length"))
+            all(>(0), adiabatic.T) || throw(ArgumentError("adiabatic: T must be positive"))
+            adiabatic = (n = Float64.(collect(adiabatic.n)), T = Float64.(collect(adiabatic.T)))
+        end
         return new{BG}(w, implicit_drift, background, variable_coefficients, krylov, rtol, parallel_streaming,
-                       x_boundary, anderson, ion_response, ion_moment_order, ion_jacobian, precondition_every, pcache)
+                       x_boundary, anderson, ion_response, ion_moment_order, ion_jacobian, precondition_every, pcache,
+                       qcache, merge_free, fcache, adiabatic)
     end
 end
 ESChargeForm(w, implicit_drift, background, args...) =
@@ -99,8 +124,16 @@ _to_host(a::AbstractArray) = Array(a)
 _on(like::Array, a::Array) = a
 _on(like, a::AbstractArray) = copyto!(similar(like, eltype(a), size(a)), a)
 
-_fixed_charge(s::ESChargeForm) = s.background === nothing ? 0 : _to_host(s.background)
-_fixed_charge(s::ESChargeForm, g) = s.background === nothing ? 0 : _on(g.Dd, _to_host(s.background))
+_fixed_charge(s::ESChargeForm) = (s.background === nothing ? 0 : _to_host(s.background)) .+
+                                  (s.adiabatic === nothing ? 0 : reshape(s.adiabatic.n, :, 1))
+_fixed_charge(s::ESChargeForm, g) = (s.background === nothing ? 0 : _on(g.Dd, _to_host(s.background))) .+
+                                     (s.adiabatic === nothing ? 0 : _on(g.Dd, reshape(s.adiabatic.n, :, 1)))
+
+# Boltzmann ions (`adiabatic`): the coefficient n0/T along x1 (host vector), or nothing; on the backend shaped (N1, 1).
+_adiabatic_coef(s::ESChargeForm) = s.adiabatic === nothing ? nothing : s.adiabatic.n ./ s.adiabatic.T
+_adiabatic_coef(s::ESChargeForm, g) = (a = _adiabatic_coef(s); a === nothing ? nothing : _on(g.Dd, reshape(a, :, 1)))
+# P φ with the Boltzmann response: cp ∇⊥·(n ∇⊥φ) − (n0/T) φ.
+_es_pol(cp, nd, φ, g, a) = a === nothing ? cp .* _es_perp(nd, φ, g) : cp .* _es_perp(nd, φ, g) .- a .* φ
 
 # Periodic spectral differentiation matrix on N nodes (N even) of a period L.
 function _spectral_diff_matrix(N::Int, L::Real)
@@ -304,6 +337,7 @@ function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, 
     end
     DnDd = De * (ns[d] .* D)
     Nd = _es_diag(ns[d])
+    Ad = (a = _adiabatic_coef(solver); a === nothing ? nothing : _es_diag(a))     # Boltzmann ions: P − diag(n0/T)
     modes = vec(g.k)
     # G(k3) depends on k3 only (one value per x3 Fourier index, not per mode)
     Gs = Dict(k3 => _streaming_factor(_drift_species(species), k3, dt, solver) for k3 in unique(last.(modes)))
@@ -323,6 +357,7 @@ function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, 
             end
         end
         P[:, :, m] .= cp .* (DnDd .- k2^2 .* Nd)
+        Ad === nothing || (P[:, :, m] .-= Ad)
     end
     return (A = A, P = P)
 end
@@ -553,7 +588,8 @@ function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry,
         end
         return y
     end
-    P(φ) = cp .* _es_perp(nd, φ, g)
+    a = _adiabatic_coef(solver, g)
+    P(φ) = _es_pol(cp, nd, φ, g, a)
     return A, P
 end
 
@@ -588,26 +624,24 @@ end
 With `solver.variable_coefficients`, GMRES iteration counts are pushed to `iters` (a vector) if given.
 """
 function es_quasineutral_phi!(sol::FieldSolution, species, grid::Grid, solver::ESChargeForm; phase = 0,
-                              iters = nothing)
+                              iters = nothing, charge = nothing)
     g = _es_geometry(grid, sol.phi.data, solver)
     md = _drift_species(species)
-    n = _to_host(_es_mean_x(_species_density(md, grid, phase), g))
     cp = solver.w * md.m / grid.b0^2
-    ρ = sum(_charge_density(sp, grid, phase) for sp in species) .+ _fixed_charge(solver, g)
-    Pm = zeros(ComplexF64, length(n), length(n), length(g.k))
-    DnD = g.De * (n .* g.D)
-    Nd = _es_diag(n)
-    for (m, k) in enumerate(vec(g.k))
-        Pm[:, :, m] .= cp .* (DnD .- k[1]^2 .* Nd)
-    end
-    W = _es_inverses(Pm, g)
+    ρs = charge === nothing ? map(_ -> nothing, species) : charge     # per species: given charge density or nothing
+    ρ = sum(c === nothing ? _charge_density(sp, grid, phase) : c for (sp, c) in zip(species, ρs)) .+ _fixed_charge(solver, g)
+    reuse = solver.variable_coefficients && solver.krylov && solver.precondition_every > 1
+    W = reuse ? _es_reused_qn_preconditioner(md, grid, solver, g, phase, cp, size(sol.phi.data)) :
+                _es_qn_preconditioner(md, grid, g, phase, cp, _adiabatic_coef(solver))
     if solver.variable_coefficients
         nd = _species_density(md, grid, phase)
-        φ, it, _ = _es_krylov(φ -> cp .* _es_perp(nd, φ, g), -ρ, W, g; solver.rtol)
+        a = _adiabatic_coef(solver, g)
+        φ, it, _ = _es_krylov(φ -> _es_pol(cp, nd, φ, g, a), -ρ, W, g; solver.rtol)
         iters === nothing || push!(iters, it)
     else
         φ = _es_precondition(-ρ, W, g)
     end
+    φ = _es_symmetrize_all(species, φ)
     copyto!(sol.phi.data, φ)
     E = es_field(φ, grid, g)
     foreach(d -> sol.E[d].data .= E[d].data, 1:3)
@@ -673,6 +707,35 @@ function _anderson!(acc::_Anderson, φ, Gφ)
     return out
 end
 
+# Solution operators of the n̄ polarisation operator cp ∇⊥·(n̄(x1) ∇⊥) per (k2, k3): the quasineutrality solve itself
+# without variable coefficients, its GMRES preconditioner with them. One dense N1 × N1 inverse per mode (∝ N1³).
+function _es_qn_preconditioner(md, grid, g, phase, cp, a = nothing)
+    n = _to_host(_es_mean_x(_species_density(md, grid, phase), g))
+    Pm = zeros(ComplexF64, length(n), length(n), length(g.k))
+    DnD = g.De * (n .* g.D)
+    Nd = _es_diag(n)
+    Ad = a === nothing ? nothing : _es_diag(a)
+    for (m, k) in enumerate(vec(g.k))
+        Pm[:, :, m] .= cp .* (DnD .- k[1]^2 .* Nd)
+        Ad === nothing || (Pm[:, :, m] .-= Ad)
+    end
+    return _es_inverses(Pm, g)
+end
+
+# The same, rebuilt every `solver.precondition_every` calls (and when cp or the field size change) and reused in between, as
+# _es_reused_preconditioner: with variable coefficients it only preconditions GMRES, which meets `rtol` with any of them.
+function _es_reused_qn_preconditioner(md, grid, solver, g, phase, cp, sz)
+    key = (cp, sz)
+    c = solver.qcache[]
+    if c !== nothing && c.key == key && c.age < solver.precondition_every
+        solver.qcache[] = (key = key, W = c.W, age = c.age + 1)
+        return c.W
+    end
+    W = _es_qn_preconditioner(md, grid, g, phase, cp, _adiabatic_coef(solver))
+    solver.qcache[] = (key = key, W = W, age = 1)
+    return W
+end
+
 # The n̄ preconditioner of the GMRES stage solves, rebuilt every `solver.precondition_every` steps (and when Δt, θ or
 # the field size change) and reused in between: n̄(x1) changes slowly, and GMRES meets its tolerance with any
 # nonsingular preconditioner, at worst in more iterations.
@@ -709,7 +772,7 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
     g = _es_geometry(grid, sol.phi.data, solver)
-    foreach(sp -> push_free!(sp, grid, dt, 1; phase, B = sol.B), species)
+    foreach(sp -> _free_applied_ahead!(sp, grid, solver, dt, phase) || push_free!(sp, grid, dt, 1; phase, B = sol.B), species)
     if solver.variable_coefficients && solver.krylov && solver.precondition_every > 1
         W = _es_reused_preconditioner(species, grid, solver, g, dt, phase, θ, size(sol.phi.data))
     else
@@ -738,7 +801,7 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
             else
                 Gφ = _es_project(φm, g) .+ _es_precondition(rhs .- M(φm), W, g)
             end
-            φm = _anderson!(acc, φm, Gφ)
+            φm = _es_symmetrize_all(species, _anderson!(acc, φm, Gφ))
         end
     else
         Ad, Pd = _on(g.Dd, ops.A), _on(g.Dd, ops.P)
@@ -746,14 +809,66 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
         for _ in 1:corrections
             ρ = _es_trial_rho(species, saved, φm, es_field(φm, grid, g), grid, dt, phase; pred, g) .+ ρfix
             rhs = -_es_fft(ρ, g) .+ _es_batched_apply(Ad, _es_fft(φm, g)) .+ (1 - θ) / θ .* Pφn
-            φm = _anderson!(acc, φm, _es_ifft(_es_batched_apply(W, rhs), g))
+            φm = _es_symmetrize_all(species, _anderson!(acc, φm, _es_ifft(_es_batched_apply(W, rhs), g)))
         end
     end
     E = es_field(φm, grid, g)
-    for sp in species
+    charge = map(species) do sp
         _push_stage!(sp, E, ScalarField(φm), grid, dt; phase)
-        push_free!(sp, grid, dt, 2; phase)
+        _free_merge!(sp, grid, solver, dt, phase)       # charge density at t^{n+1}, or nothing after a plain X(dt/2)
     end
-    es_quasineutral_phi!(sol, species, grid, solver; phase, iters)
+    es_quasineutral_phi!(sol, species, grid, solver; phase, iters, charge)
     return φm
+end
+
+# Projection of φ on the subspace that all species represent: the identity, except for species on a symmetric part of the
+# box (point-mirror walls, point_mirror.jl: φ ← (φ + Pφ)/2). Without it the part of φ outside that subspace (seeded at
+# round-off) meets the other species without the response of the restricted one, and grows.
+_es_symmetrize_all(species, φ) = foldl((a, sp) -> _es_symmetrize(sp, a), species; init = φ)
+_es_symmetrize(sp, φ) = φ
+
+# --- Merged free streaming (`merge_free`) ---------------------------------------------------------------------------
+_can_merge(sp) = false
+_can_merge(sp::KineticSpecies) = getfield(sp, :model).xwall === nothing
+_free_key(sp) = objectid(sp.dist.data)                  # the fcache key of a species (its f)
+
+# End of a step: X(dt/2) at ¾ of this step and X(dt/2) at ¼ of the next (assumed: same dt, phase + Ω dt, as `_end_phase`)
+# in one fused free streaming; returns the charge density after the first. Otherwise the plain X(dt/2), returning nothing.
+function _free_merge!(sp, grid, solver, dt, phase)
+    (solver.merge_free && _can_merge(sp)) || (push_free!(sp, grid, dt, 2; phase); return nothing)
+    next = _end_phase(sp, grid, dt, phase)
+    n = _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt, phase, 0.75, 0.5),
+                                    _kinetic_time(sp, grid, dt, next, 0.25, 0.5)); density_after = 1)
+    solver.fcache[_free_key(sp)] = (dt, next)
+    return sp.q .* n
+end
+
+# Start of a step: true if this species' X(dt/2) was applied ahead for this dt and phase (nothing to do); if it was
+# applied for another dt or phase, it is undone first and false returned (the caller does the plain X(dt/2)).
+function _free_applied_ahead!(sp, grid, solver, dt, phase)
+    _can_merge(sp) || return false
+    key = _free_key(sp)
+    haskey(solver.fcache, key) || return false
+    dt0, ph0 = pop!(solver.fcache, key)
+    dt0 == dt && isapprox(ph0, phase; rtol = 1e-12, atol = 1e-12) && return true
+    _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt0, ph0, 0.25, -0.5),))
+    return false
+end
+
+"""
+    es_sync_free!(species, grid, solver::ESChargeForm)
+
+With `merge_free`, undo the X(dt/2) that the last step applied ahead to the kinetic species, so that their f is at the
+end of that step (t^{n+1}) for moments, output or checkpoints. The next step then does its first X(dt/2) itself. A no-op
+for species without a pending advance. Nyquist modes of x keep the factor cos² of the advance and undo (as two sweeps).
+"""
+function es_sync_free!(species, grid::Grid, solver::ESChargeForm)
+    for sp in species
+        _can_merge(sp) || continue
+        key = _free_key(sp)
+        haskey(solver.fcache, key) || continue
+        dt0, ph0 = pop!(solver.fcache, key)
+        _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt0, ph0, 0.25, -0.5),))
+    end
+    return species
 end

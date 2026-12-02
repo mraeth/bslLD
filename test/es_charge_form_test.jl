@@ -144,6 +144,31 @@ end
         @test maximum(abs, bslLD._es_project(bslLD.moments_at(el, grid, 0.0)[1] .+ n0 .+ Pφ, g)) /
               maximum(abs, Pφ) < 1e-6
     end
+    @testset "quasineutrality solve with a reused (stale) preconditioner: same φ" begin
+        # precondition_every > 1 reuses the n̄ polarisation inverses of es_quasineutral_phi! between calls; GMRES still
+        # meets rtol, so φ of a different state (another n̄) equals the freshly preconditioned solve to that tolerance.
+        Nx, Ny, Lx, μ = 16, 8, 100.0, 1 / 3670
+        grid = bslLD.Grid([0.0, 0.0, -1.0], [Lx, 100.0, 1.0], [Nx, Ny, 2], 2, 1.0, 3)
+        x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])
+        n0 = [exp(0.05Lx / 2π * sin(2π * x[i] / Lx)) for i in 1:Nx, j in 1:Ny]
+        state(a, ph) = bslLD.Species(bslLD.FullDK(grid, n0 .* [1 + a * cos(2π * y[j] / 100 + ph) * sin(4π * x[i] / Lx)
+                                                              for i in 1:Nx, j in 1:Ny]; T_e = 1.0, Nv = 4); q = -1.0, m = μ)
+        z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ in 1:3])
+        reused = bslLD.ESChargeForm(; background = n0, variable_coefficients = true, precondition_every = 3)
+        fresh = bslLD.ESChargeForm(; background = n0, variable_coefficients = true)
+        s1, s2 = bslLD.FieldSolution(z3(), z3()), bslLD.FieldSolution(z3(), z3())
+        bslLD.es_quasineutral_phi!(s1, (state(1e-4, 0.3),), grid, reused)     # builds the cache from this n̄
+        @test reused.qcache[].age == 1
+        el = state(0.3, 1.1)                                                  # another state: n̄(x1) changed by 30 %
+        it = Int[]
+        bslLD.es_quasineutral_phi!(s1, (el,), grid, reused; iters = it)
+        @test reused.qcache[].age == 2
+        bslLD.es_quasineutral_phi!(s2, (el,), grid, fresh)
+        @test fresh.qcache[] === nothing
+        @test maximum(abs, s1.phi.data .- s2.phi.data) / maximum(abs, s2.phi.data) < 1e-8
+        @test it[1] > 0
+    end
+
     @testset "FullDK v∥ filter: no recurrence, density and early times unchanged" begin
         vm = 4.0
         grid = bslLD.Grid([0.0, 0.0, 0.0, -vm, -vm, -vm], [4.0, 4.0, 2π, vm, vm, vm], [4, 4, 8, 4, 4, 4], 3, 1.0, 3)

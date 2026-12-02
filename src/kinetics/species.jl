@@ -15,14 +15,19 @@ end
 
 # Full-orbit kinetic model (gyration in the rotating frame of the advectors). `xwall`: nothing (periodic x), or the
 # Lagrange method of the x1 advection with `Mirror()` walls on the first and last x1 node (`Kinetic(dist; x_boundary =
-# :mirror, order)`, used by the charge-form steps).
+# :mirror, order)`, used by the charge-form steps). `point`: the wall image is the point mirror (x1, x2, v⊥) →
+# (2x_w − x1, −x2, −v⊥) (a rotation by π about the wall line around B; `x_boundary = :point_mirror`), not the image at
+# the same x2 (`:mirror`).
 struct Kinetic{DG<:DistributionGrid,XW} <: DistributionModel
     dist::DG
     xwall::XW
+    point::Bool
 end
+Kinetic(dist::DistributionGrid, xwall) = Kinetic(dist, xwall, false)
 function Kinetic(dist::DistributionGrid; x_boundary::Symbol = :periodic, order::Int = 8)
-    x_boundary in (:periodic, :mirror) || throw(ArgumentError("x_boundary must be :periodic or :mirror"))
-    return Kinetic(dist, x_boundary === :mirror ? Lagrange(order) : nothing)
+    x_boundary in (:periodic, :mirror, :point_mirror) ||
+        throw(ArgumentError("x_boundary must be :periodic, :mirror or :point_mirror"))
+    return Kinetic(dist, x_boundary === :periodic ? nothing : Lagrange(order), x_boundary === :point_mirror)
 end
 
 function Species(m::Real, q::Real, model::AbstractModel)
@@ -49,5 +54,5 @@ Base.propertynames(sp::Species) = (fieldnames(Species)..., propertynames(getfiel
 gyro_frequency(s::Species, grid::Grid) = abs(s.q) / s.m * grid.b0
 
 import PlasmaCore: backend_copy
-backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.xwall)
+backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.xwall, model.point)
 backend_copy(sp::Species) = Species(sp.m, sp.q, backend_copy(getfield(sp, :model)))

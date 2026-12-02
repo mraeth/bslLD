@@ -112,6 +112,7 @@ using PlasmaCore:
 include("kinetics/interpolation.jl")
 include("kinetics/species.jl")
 include("kinetics/advectorCart.jl")
+include("kinetics/advectorFused.jl")
 include("kinetics/advectorPolar.jl")
 include("kinetics/initialization.jl")
 include("kinetics/moments.jl")
@@ -131,5 +132,6 @@ include("sources.jl")
 include("maxwell/dk_full.jl")
 include("maxwell/es_charge_form.jl")
 include("maxwell/es_moment_predictor.jl")
+include("maxwell/point_mirror.jl")
 
 end # module bslLD

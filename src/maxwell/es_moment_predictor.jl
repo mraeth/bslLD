@@ -24,7 +24,8 @@
 # above in (q, r), q + r ≤ order. The kick: the binomial shift of M^± misses the grid points that the push's spectral v
 # shift moves across u1 = 0, an error linear in the kick that grows with k_x (3e-3 at |k⊥| ≈ 9 on the case grid);
 # edge-correction moments with the push's spectral v derivative remove it to first order in the kick
-# (`_ep_half_weights`).
+# (`_ep_half_weights`). Point-mirror walls (`Kinetic.point`): the image is (x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥), so the
+# partner half enters the wall and halo rows at the x2-reflected column (`_ep_xop`, `_ep_xsweep_kernel!`).
 #
 # The moments are one pass over f^* for the v∥ powers, then one kernel launch for all monomials (blocks of 16 accumulated
 # in registers, one thread per point and block), packed as (points, monomials); everything else is on spatial arrays.
@@ -232,7 +233,7 @@ function _moment_predictor(sp::KineticSpecies, grid::Grid, dt, phase, order::Int
     Mall = _ep_moments_packed(sp, grid, p¾, mons, _ep_half_weights(R(grid.Bdir, -eas * p¾), D1, D2))
     κ = vth * dt / 2 / grid.delta[1]
     return _MomentPredictor(Mall, size(sp.dist.data)[1:NX], R(grid.Bdir, eas * p½), mons, Rd, eas * dt, vth * dt / 2,
-                            (κ = κ, a = _ep_lagrange_coeffs(W), W = W))
+                            (κ = κ, a = _ep_lagrange_coeffs(W), W = W, point = getfield(sp, :model).point))
 end
 
 _ep_width(::Lagrange{W}) where {W} = W
@@ -365,14 +366,22 @@ function _ep_xop(P::_MomentPredictor, g::_ESGeometry)
                 push!(mats, ((-P.vτ)^α[1] / factorial(α[1])) .* g.De^α[1]); push!(ks, k); push!(hs, 1)
             end
         else
-            κ, a, W = P.xw
+            κ, a, W = P.xw.κ, P.xw.a, P.xw.W
             for p in 0:W-1
                 k = idx[(p, q, r)]
                 par = iseven(p + q) ? 1.0 : -1.0
                 Z = zero(Id)
                 # X = Σ_σ sweep(own half σ, partner) : M^+ enters as own (σ = 1) and as partner (σ = 2), M^- the reverse
-                push!(mats, _ep_sweep(Id, Z, p, par, 1, κ, a, W) .+ _ep_sweep(Z, Id, p, par, 2, κ, a, W)); push!(ks, k); push!(hs, 1)
-                push!(mats, _ep_sweep(Z, Id, p, par, 1, κ, a, W) .+ _ep_sweep(Id, Z, p, par, 2, κ, a, W)); push!(ks, k); push!(hs, 2)
+                if !P.xw.point
+                    push!(mats, _ep_sweep(Id, Z, p, par, 1, κ, a, W) .+ _ep_sweep(Z, Id, p, par, 2, κ, a, W)); push!(ks, k); push!(hs, 1)
+                    push!(mats, _ep_sweep(Z, Id, p, par, 1, κ, a, W) .+ _ep_sweep(Id, Z, p, par, 2, κ, a, W)); push!(ks, k); push!(hs, 2)
+                else
+                    # point mirror: the partner (halo and wall rows) is the moment of the other half at −x2 (hs 3, 4)
+                    push!(mats, _ep_sweep(Id, Z, p, par, 1, κ, a, W)); push!(ks, k); push!(hs, 1)
+                    push!(mats, _ep_sweep(Z, Id, p, par, 2, κ, a, W)); push!(ks, k); push!(hs, 3)
+                    push!(mats, _ep_sweep(Id, Z, p, par, 2, κ, a, W)); push!(ks, k); push!(hs, 2)
+                    push!(mats, _ep_sweep(Z, Id, p, par, 1, κ, a, W)); push!(ks, k); push!(hs, 4)
+                end
             end
         end
         push!(ptr, length(ks) + 1)
@@ -384,26 +393,32 @@ function _ep_xop(P::_MomentPredictor, g::_ESGeometry)
     end
     up(x) = _on(g.Dd, x)
     A = up(reduce((x, y) -> cat(x, y; dims = 3), mats))
+    # column map of the x2-reflected partner (point mirror): r = (j, l, …) → (mod(−(j − 1), N2) + 1, l, …)
+    ys = size(g.k)
+    rmap = Int32[LinearIndices(ys)[mod(-(J[1] - 1), ys[1]) + 1, Tuple(J)[2:end]...] for J in CartesianIndices(ys)]
     c = (g = g, key = key, A = A, ptr = up(ptr), ks = up(ks), hs = up(hs), S = up(reshape(S, 1, size(S)...)),
-         nqr = length(qrs))
+         nqr = length(qrs), rmap = up(vec(rmap)))
     P.xop[] = c
     _EP_XOP[] = c
     return c
 end
 
-# X[i1, n, r] = Σ_{terms of qr n} Σ_j A[i1, j, term] K_h[j, r, k] (K_h the packed kicked moments of half h as (N1, rest, monomials)).
-@kernel function _ep_xsweep_kernel!(X, @Const(A), @Const(K1), @Const(K2), @Const(ptr), @Const(ks), @Const(hs))
+# X[i1, n, r] = Σ_{terms of qr n} Σ_j A[i1, j, term] K_h[j, r', k] (K_h the packed kicked moments of half h as (N1, rest,
+# monomials); h = hs mod 2 (1: hs 1, 3; 2: hs 2, 4); r' = r, or rmap[r] (the column at −x2) for hs 3, 4 (point mirror)).
+@kernel function _ep_xsweep_kernel!(X, @Const(A), @Const(K1), @Const(K2), @Const(ptr), @Const(ks), @Const(hs), @Const(rmap))
     i1, n, r = @index(Global, NTuple)
     acc = zero(eltype(X))
     for t in ptr[n]:ptr[n+1]-1
         k = ks[t]
-        if hs[t] == 1
+        h = hs[t]
+        rr = h <= 2 ? r : Int(rmap[r])
+        if h == 1 || h == 3
             for j in axes(A, 2)
-                acc += A[i1, j, t] * K1[j, r, k]
+                acc += A[i1, j, t] * K1[j, rr, k]
             end
         else
             for j in axes(A, 2)
-                acc += A[i1, j, t] * K2[j, r, k]
+                acc += A[i1, j, t] * K2[j, rr, k]
             end
         end
     end
@@ -419,7 +434,7 @@ function _ep_stream_packed(P::_MomentPredictor, K, g::_ESGeometry)
     K3 = map(Kh -> reshape(Kh, N1, nr, :), K)
     X = similar(K[1], N1, c.nqr, nr)
     be = get_backend(X)
-    _ep_xsweep_kernel!(be)(X, c.A, K3[1], K3[end], c.ptr, c.ks, c.hs; ndrange = size(X))
+    _ep_xsweep_kernel!(be)(X, c.A, K3[1], K3[end], c.ptr, c.ks, c.hs, c.rmap; ndrange = size(X))
     KernelAbstractions.synchronize(be)
     X̂ = reshape(_planned_fft(complex(reshape(X, N1 * c.nqr, xs[2:end]...)), 2:g.nx), N1, c.nqr, xs[2:end]...)
     n̂ = sum(c.S .* X̂; dims = 2)

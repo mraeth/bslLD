@@ -39,6 +39,7 @@ struct XShiftContext{GT,KT,VAT,SXT,SVT,PT,VTT,EST,FT,VDT}
     electric_scale::EST
     vflip::FT  # which velocity components a mirror on this axis reverses
     vdirs::VDT
+    yflip::Bool  # point mirror: the image of a line is taken at −x2 as well (x1 walls only)
 end
 
 struct VShiftContext{GT,ET,KT,SXT,SVT,PT,EST,VDT}
@@ -136,16 +137,26 @@ end
 _buffer!(make, plan::AdvectionPlan, key) =
     lock(() -> get!(make, plan.buffers, key), _plan_cache_lock)
 
+# Complex work buffer of the Fourier sweeps (the size of f), shared by every axis and by the fused free streaming
+# (advectorFused.jl, which uses its leading part).
+_ff_buffer(plan::AdvectionPlan, f::DistributionGrid{DT}) where {DT} =
+    _buffer!(() -> similar(f.data, Complex{DT}), plan, :ffbuf)
+
+# In-place FFT plans along axis `axis` of the work buffer, built on first use of that axis: axes that never sweep
+# (e.g. the x axes under the fused free streaming) get no plan and, under `FFT_AXIS_POLICY[] = :auto`, cause no shared
+# permuted-copy buffer. `shared`: one permuted-copy buffer for all axes that need it.
+_axis_plans!(plan::AdvectionPlan, f, axis) =
+    _buffer!(plan, (:fft, axis)) do
+        _fft_plans!(_ff_buffer(plan, f), axis, _buffer!(() -> Ref{Any}(nothing), plan, :shared))
+    end
+
 # Complex work buffer and in-place FFT plans along every axis (x axes first, then v).
 _spectral_buffers(
     plan::AdvectionPlan,
     f::DistributionGrid{DT,NX,NV,NXNV},
-) where {DT,NX,NV,NXNV} = _buffer!(plan, :spectral) do
-    ff_buf = similar(f.data, Complex{DT})
-    shared = Ref{Any}(nothing)            # one permuted-copy buffer for all axes that need it
-    plans = ntuple(d -> _fft_plans!(ff_buf, d, shared), Val(NXNV))
-    (ff_buf, map(first, plans), map(last, plans))
-end
+) where {DT,NX,NV,NXNV} =
+    (_ff_buffer(plan, f), ntuple(d -> first(_axis_plans!(plan, f, d)), Val(NXNV)),
+     ntuple(d -> last(_axis_plans!(plan, f, d)), Val(NXNV)))
 
 # In-place FFT along axis `perm[1]` through a permuted copy with that axis first. For FFT backends that cannot
 # batch over dimensions on both sides of the transformed one (AMDGPU's rocFFT: "batching dims must be sequential").
@@ -163,20 +174,54 @@ function Base.:*(p::PermutedFFTPlan, x)
     return x
 end
 
-# Forward and inverse in-place plans along axis `d` of `buf`. The permuted fallback uses one buffer for both, and
+# Forward and unnormalised inverse (`bfft`) in-place plans along axis `d` of `buf`; the sweep puts the 1/n into its phase
+# table (`_multiply_phase!(…; scale)`), which saves a separate scaling pass. The permuted fallback uses one buffer for both, and
 # `shared[]` (created on first use, the size of `buf`) for every axis: each axis reshapes it to its permuted shape.
+# `FFT_AXIS_POLICY[]`: `:auto` (default) — on a GPU and for an inner axis (batch dimensions on both sides, which cuFFT
+# runs as one launch per outer index), both plans are timed once and the faster is kept; `:direct` — the direct plan
+# wherever it can be planned (no shared buffer unless planning fails, as on rocFFT). The CPU always plans directly.
+const FFT_AXIS_POLICY = Ref(:auto)
+
+function _permuted_plans(buf, d, shared)
+    perm = (d, filter(!=(d), ntuple(identity, ndims(buf)))...)
+    shared[] === nothing && (shared[] = similar(buf))
+    tmp = reshape(shared[], map(i -> size(buf, i), perm))
+    iperm = Tuple(invperm(collect(perm)))
+    return (PermutedFFTPlan(tmp, perm, iperm, plan_fft!(tmp, 1)),
+            PermutedFFTPlan(tmp, perm, iperm, plan_bfft!(tmp, 1)))
+end
+
+function _time_plan(p, buf; n = 3)
+    exec = get_backend(buf)
+    p * buf; KernelAbstractions.synchronize(exec)
+    ts = map(1:n) do _
+        t = time_ns(); p * buf; KernelAbstractions.synchronize(exec); time_ns() - t
+    end
+    return sort(ts)[(n + 1) ÷ 2]
+end
+
 function _fft_plans!(buf, d, shared = Ref{Any}(nothing))
-    try
-        return (plan_fft!(buf, d), plan_ifft!(buf, d))
+    direct = try
+        (plan_fft!(buf, d), plan_bfft!(buf, d))
     catch err
         err isa ArgumentError || rethrow()
-        perm = (d, filter(!=(d), ntuple(identity, ndims(buf)))...)
-        shared[] === nothing && (shared[] = similar(buf))
-        tmp = reshape(shared[], map(i -> size(buf, i), perm))
-        iperm = Tuple(invperm(collect(perm)))
-        return (PermutedFFTPlan(tmp, perm, iperm, plan_fft!(tmp, 1)),
-                PermutedFFTPlan(tmp, perm, iperm, plan_ifft!(tmp, 1)))
+        nothing
     end
+    direct === nothing && return _permuted_plans(buf, d, shared)
+    (FFT_AXIS_POLICY[] === :auto && !(buf isa Array) && 1 < d < ndims(buf)) || return direct
+    had_shared = shared[] !== nothing
+    permuted = _permuted_plans(buf, d, shared)
+    _time_plan(permuted[1], buf) < _time_plan(direct[1], buf) && return permuted
+    # Free the trial buffer now: with lazy per-axis plans the next axis may allocate another one before Julia's GC runs
+    # (three 2-copy buffers at once ran out of memory at the case size). Neither KernelAbstractions.unsafe_free! (a no-op
+    # for a CuArray) nor `finalize` releases it with CUDA 6, only a GC: drop every reference and collect (once per axis,
+    # when its plans are first built).
+    if !had_shared
+        shared[] = nothing
+        permuted = nothing
+        GC.gc(true)
+    end
+    return direct
 end
 
 _work_buffer(plan::AdvectionPlan, f) =
@@ -211,13 +256,54 @@ function _get_plan(
     end
 end
 
+# Phase factors of one Fourier sweep from a table. The v-shift phase depends on (x, k_v) only and the x-shift phase on
+# (k_x, v) only, so the table has prod(sizes_x) × n or n × prod(sizes_v) entries and the multiply is a broadcast over
+# the array reshaped to (…, n, …): no index arithmetic, rotation or cis per element (the per-element kernel,
+# `spectral_multiply_kernel!` with `ctx(i)`, was bound by FP64 and Int64-division throughput on the H100). The table
+# entries are computed by the same expressions as `compute_v_multiplier`/`compute_x_multiplier`, in the same order;
+# the rotation is formed once on the host.
+function _multiply_phase!(buf, ctx::VShiftContext; scale = 1)
+    d, sv = ctx.dir, ctx.sizes_v
+    n, nx = sv[d], prod(ctx.sizes_x)
+    pre, post = prod(sv[1:d-1]; init = 1), prod(sv[d+1:end]; init = 1)
+    rot = R(ctx.grid.Bdir, ctx.electric_scale * ctx.phi)
+    s = fill!(similar(ctx.k, nx), zero(eltype(ctx.k)))     # Δv(x), as `_v_displacement`
+    for dv in 1:length(ctx.e_components)
+        s .+= vec(ctx.e_components[dv]) .* rot[ctx.vdirs[d], ctx.vdirs[dv]]
+    end
+    T = cis.(-ctx.dt .* reshape(ctx.k, 1, n) .* ctx.electric_scale .* s)
+    isone(scale) || (T .*= scale)
+    reshape(buf, nx, pre, n, post) .*= reshape(T, nx, 1, n, 1)
+    return buf
+end
+
+function _multiply_phase!(buf, ctx::XShiftContext; scale = 1)
+    d, sx, sv = ctx.dir, ctx.sizes_x, ctx.sizes_v
+    n, nv, NV = sx[d], prod(sv), length(sv)
+    pre, post = prod(sx[1:d-1]; init = 1), prod(sx[d+1:end]; init = 1)
+    rot = R(ctx.grid.Bdir, -ctx.electric_scale * ctx.phi)
+    xd = fill!(similar(ctx.k, sv), zero(eltype(ctx.k)))   # x displacement per v node, as `_x_displacement`
+    for dv in 1:NV
+        xd .+= reshape(ctx.vaxes[dv], ntuple(i -> i == dv ? sv[dv] : 1, NV)) .* rot[d, ctx.vdirs[dv]]
+    end
+    T = cis.(-ctx.dt .* ctx.k .* ctx.vth .* reshape(xd, 1, nv))
+    isone(scale) || (T .*= scale)
+    reshape(buf, pre, n, post, nv) .*= reshape(T, 1, n, 1, nv)
+    return buf
+end
+
+# The per-element kernel (PlasmaCore's `spectral_multiply_kernel!` with `ctx(i)`), kept as the reference for tests.
+_multiply_phase_reference!(buf, ctx) =
+    (spectral_multiply_kernel!(get_backend(buf))(buf, ctx; ndrange = length(buf)); buf)
+
+# The copies run as linear broadcasts (`vec`): the 6D Cartesian broadcast spends its time on index arithmetic.
 function _apply_phase_shift!(f, ff_buf, fwd_plan, inv_plan, kernel!, ctx, exec)
-    @. ff_buf = f.data
+    vec(ff_buf) .= vec(f.data)
     fwd_plan * ff_buf
     kernel!(ff_buf, ctx; ndrange = length(ff_buf))
     KernelAbstractions.synchronize(exec)
     inv_plan * ff_buf
-    @. f.data = real(ff_buf)
+    vec(f.data) .= real.(vec(ff_buf))
     return nothing
 end
 
@@ -610,8 +696,9 @@ _mirror_shift_bound(ctx::XShiftContext) =
 _mirror_halo(ctx, ::Val{W}) where {W} =
     W ÷ 2 + max(1, ceil(Int, _mirror_shift_bound(ctx) + 1e-9))
 
-# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P`,
-# handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
+# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P` (with `ctx.yflip`, the point
+# mirror, also at the reflected x2 index j → mod(−(j − 1), N2) + 1, x2 periodic with a node at 0), handled by the thread
+# with `L <= P`. A line's halo reads only its partner, so no other
 # thread touches either line. The thread first symmetrises the wall nodes of both lines,
 # f(x_b, v) <- (f(x_b, v) + f(x_b, R v)) / 2, in place, then copies the reflected nodes of
 # each line into the other's halo: left node 1-h is node min(1+h, N), right node N+h is
@@ -621,10 +708,11 @@ _mirror_halo(ctx, ::Val{W}) where {W} =
     lsx, lsv = _line_sizes(ctx)
     ixs, ivs = index_1d_to_combined(L, lsx, lsv)
     fv = _flip_v(ctx, ivs)
-    P = index_combined_to_1d(ixs, fv, lsx, lsv)
+    ixp = ctx.yflip ? Base.setindex(ixs, mod(-(ixs[2] - 1), ctx.sizes_x[2]) + 1, 2) : ixs   # point mirror: at −x2
+    P = index_combined_to_1d(ixp, fv, lsx, lsv)
     if L <= P
         A0 = _line_linear_index(ctx, ixs, ivs, 1) - st    # node j of line L at A0 + j*st
-        B0 = _line_linear_index(ctx, ixs, fv, 1) - st     # node j of line P at B0 + j*st
+        B0 = _line_linear_index(ctx, ixp, fv, 1) - st     # node j of line P at B0 + j*st
         @inbounds for i in (1, N)
             mean = (src[A0+i*st] + src[B0+i*st]) / 2
             src[A0+i*st] = mean
@@ -848,7 +936,7 @@ end
 _default_vdirs(grid::CartGrid) = ntuple(identity, length(grid.vaxes))
 
 function _x_context(sp::DistSpecies, grid::CartGrid, simTime::SimulationTime, dir, plan,
-                    vdirs = _default_vdirs(grid))
+                    vdirs = _default_vdirs(grid), yflip::Bool = false)
     DT = eltype(sp.dist.data)
     sizes_x, sizes_v = _cartesian_axis_sizes(grid)
     NV = length(grid.vaxes)
@@ -866,6 +954,7 @@ function _x_context(sp::DistSpecies, grid::CartGrid, simTime::SimulationTime, di
         DT(electric_acceleration_scale(sp)),
         _mirror_flip(grid.Bdir, dir, Val(NV), vdirs),
         vdirs,
+        yflip,
     )
 end
 
@@ -901,14 +990,15 @@ end
 # `contexts` and `axes` (array dimension of each context) run in sequence.
 function _advect!(f, plan, ::Fourier, ::Periodic, contexts, axes)
     exec = plan.backend
-    ff_buf, fwd, inv = _spectral_buffers(plan, f)
+    ff_buf = _ff_buffer(plan, f)
     for (ctx, axis) in zip(contexts, axes)
+        fwd, inv = _axis_plans!(plan, f, axis)
         _apply_phase_shift!(
             f,
             ff_buf,
-            fwd[axis],
-            inv[axis],
-            spectral_multiply_kernel!(exec),
+            fwd,
+            inv,
+            (buf, c; ndrange) -> _multiply_phase!(buf, c; scale = 1 / size(buf, axis)),   # 1/n of the bfft
             ctx,
             exec,
         )
@@ -967,14 +1057,17 @@ function _advect_x!(
     method,
     boundary,
     vdirs = _default_vdirs(grid),
+    yflip::Bool = false,
 )
     NX = length(grid.xaxes)
     all(in(1:NX), dirs) || throw(ArgumentError("advectX! direction $dirs out of 1:$NX"))
+    yflip && !(boundary isa Mirror && dirs == 1:1 && NX >= 2) &&
+        throw(ArgumentError("yflip (point mirror) needs a Mirror() sweep along x1 and an x2 axis"))
     if boundary isa Mirror && method isa Lagrange
         foreach(dir -> _check_mirror_axes(grid, dir, stencil_order(method)), dirs)
     end
     plan = _get_plan(sp.dist, grid)
-    contexts = (_x_context(sp, grid, simTime, dir, plan, vdirs) for dir in dirs)
+    contexts = (_x_context(sp, grid, simTime, dir, plan, vdirs, yflip) for dir in dirs)
     _advect!(sp.dist, plan, method, boundary, contexts, dirs)
     return nothing
 end
@@ -1016,7 +1109,8 @@ advectX!(
     method = Fourier(),
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-) = _advect_x!(sp, grid, simTime, dir:dir, method, boundary, vdirs)
+    yflip::Bool = false,
+) = _advect_x!(sp, grid, simTime, dir:dir, method, boundary, vdirs, yflip)
 
 advectV!(
     sp::DistSpecies,

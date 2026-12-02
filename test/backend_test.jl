@@ -117,6 +117,23 @@ function _backend_cases()
     out["walls step φ"] = _host(sol.phi.data)
     out["walls step Δf_e"] = Δ(F(el), fe0)
 
+    # 3x1v electrons with Boltzmann ions (`ESChargeForm(adiabatic)`), k_z ≠ 0: quasineutral φ and one step.
+    grid, φa, _ = _backend_dk_setup()
+    xa, La = collect(grid.xaxes[1]), grid.max[1] - grid.min[1]
+    na = [exp(0.05La / 2π * sin(2π * x / La)) for x in xa]
+    Ta = [1 + 0.1 * cos(2π * x / La) for x in xa]
+    el = bslLD.Species(bslLD.FullDK(grid, na .* (1 .+ 1e-3 .* φa ./ maximum(abs, φa)); T_e = 1.0, Nv = 16, exb = :rk4,
+                                    dealias = :pad); q = -1.0, m = μ)
+    sol = bslLD.FieldSolution(zk(), zk())
+    solver = bslLD.ESChargeForm(; adiabatic = (n = na, T = Ta), variable_coefficients = true)
+    bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
+    out["es_quasineutral adiabatic φ"] = _host(sol.phi.data)
+    fe0 = _host(F(el))
+    φm = bslLD.step_es_charge_form!((el,), sol, grid, solver, 0.1; damping_rate = 1.0, corrections = 3)
+    out["step adiabatic φm"] = _host(φm)
+    out["step adiabatic φ"] = _host(sol.phi.data)
+    out["step adiabatic Δf_e"] = Δ(F(el), fe0)
+
     # Kinetic ions (2x3v) with FullDK electrons: quasineutral φ and one charge-form step with variable
     # coefficients (GMRES) and the dealiased RK4 E×B push.
     Nx, Ny, Nv, Lx, vm = 16, 8, 8, 100.0, 5.0
@@ -154,6 +171,20 @@ function _backend_cases()
     φm = bslLD.step_es_charge_form!((ions, el), sol, grid, solver, 0.05; damping_rate = 1.0, corrections = 2)
     out["step_es_charge_form moments φm"] = _host(φm)
     out["step_es_charge_form moments Δf_i"] = Δ(ions.dist.data, fi0)
+
+    # Two steps from the same state with the merged, fused free streaming of the ions (merge_free), then es_sync_free!.
+    sf = bslLD.ScalarField(copy(fi0))                 # f1 may have been changed in place by the case above (CPU)
+    ions = bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf))
+    el = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, exb = :rk4, dealias = true); q = -1.0, m = μ)
+    sol = bslLD.FieldSolution(z3(), z3())
+    solver = bslLD.ESChargeForm(; variable_coefficients = true, merge_free = true)
+    bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)
+    for ph in (0.0, 0.05)
+        bslLD.step_es_charge_form!((ions, el), sol, grid, solver, 0.05; phase = ph, damping_rate = 1.0, corrections = 2)
+    end
+    out["step_es_charge_form merged φ"] = _host(sol.phi.data)
+    bslLD.es_sync_free!((ions, el), grid, solver)
+    out["step_es_charge_form merged Δf_i"] = Δ(ions.dist.data, fi0)
 
     # Moment predictor of walled ions (Lagrange(8), Mirror()): predicted density at a Dirichlet φ.
     Nw = 17
