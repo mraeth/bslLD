@@ -201,6 +201,51 @@ function _backend_cases()
     Jw = bslLD._predict_density_jacobian(Pw, bslLD.es_field(φw, gwi, gw2), gw2)
     δφw = bslLD.backend_array([0.03 * sin(π * xw[i] / Lx) * sin(4π * y[j] / 100 + 0.7) for i in 1:Nw, j in 1:Ny])
     out["walls moment predictor Jacobian"] = _host(Jw(bslLD.es_field(δφw, gwi, gw2)))
+
+    # Point-mirror walls (3x3v, Fourier x push with v⊥ pairs, odd v grid: the self-paired v⊥ = 0 column): two merged :moments
+    # steps with FullDK electrons on the doubled box, and the mode-symmetric stage preconditioner applied to a field.
+    N1, Np, vp, Lp, Lyp, Lzp = 9, 4, 5.0, 12.0, 9.0, 300.0
+    Δp = Lp / (N1 - 1)
+    lop = [0.0, 0.0, 0.0, -vp, -vp, -vp]
+    gph = bslLD.Grid(lop, [Lp + Δp, Lyp, Lzp, vp, vp, vp], [N1, Np, Np, 6, 6, 6], 3, 1.0, 3)
+    gpd = bslLD.Grid(lop, [2Lp, Lyp, Lzp, vp, vp, vp], [2N1 - 2, Np, Np, 6, 6, 6], 3, 1.0, 3)
+    xp, yp, zp, vv = collect(gph.xaxes[1]), collect(gph.xaxes[2]), collect(gph.xaxes[3]), collect(gph.vaxes[1])
+    Mp = exp.(-vv .^ 2 ./ 2); Mp ./= sum(Mp) * gph.delta[4]
+    fp = [exp(0.2 * cos(π * (xp[i] + vv[b]) / Lp)) *
+          (1 + 0.01 * (sin(2π * yp[j] / Lyp + 0.3) * cos(π * xp[i] / Lp + 0.2) * (1 + 0.3cos(2π * zp[l] / Lzp)) +
+                       0.5 * vv[a_] * sin(2π * yp[j] / Lyp) + 0.2 * vv[c] * sin(2π * zp[l] / Lzp))) * Mp[a_] * Mp[b] * Mp[c]
+          for i in 1:N1, j in 1:Np, l in 1:Np, a_ in eachindex(vv), b in eachindex(vv), c in eachindex(vv)]
+    jf = [mod(-(j - 1), Np) + 1 for j in 1:Np]
+    for i in (1, N1)                                  # the wall nodes are their own image
+        w = fp[i:i, :, :, :, :, :]
+        fp[i:i, :, :, :, :, :] .= (w .+ w[:, jf, :, end:-1:1, end:-1:1, :]) ./ 2
+    end
+    sfp = bslLD.ScalarField(bslLD.backend_array(fp))
+    shp = bslLD.Species(1.0, 1.0, bslLD.Kinetic(bslLD.DistributionGridImpl{3,3,bslLD.Cart,typeof(sfp)}(sfp);
+                                                x_boundary = :point_mirror))
+    pm = bslLD.Species(1.0, 1.0, bslLD.PointMirrorKinetic(shp, gph, gpd))
+    xd = collect(gpd.xaxes[1])
+    pert = [1 + 1e-4 * (cos(π * xd[i] / Lp) * cos(2π * yp[j] / Lyp) + 0.5 * sin(π * xd[i] / Lp) * sin(2π * yp[j] / Lyp)) *
+            cos(2π * zp[l] / Lzp) for i in eachindex(xd), j in 1:Np, l in 1:Np]
+    nip = _host(bslLD._species_density(pm, gpd, 0.0))
+    elp = bslLD.Species(bslLD.FullDK(gpd, nip .* pert; T_e = 1.0, Nv = 8); q = -1.0, m = μ)
+    zp3() = bslLD.VectorField([bslLD.ScalarField(zeros(size(nip))) for _ in 1:3])
+    solp = bslLD.FieldSolution(zp3(), zp3())
+    solverp = bslLD.ESChargeForm(; variable_coefficients = true, merge_free = true, ion_response = :moments,
+                                 ion_moment_order = 5, precondition_every = 2, rtol = 1e-12)
+    bslLD.es_quasineutral_phi!(solp, (pm, elp), gpd, solverp)
+    fp0 = _host(shp.dist.data)
+    for ph in (0.0, 0.05)
+        bslLD.step_es_charge_form!((pm, elp), solp, gpd, solverp, 0.05; phase = ph, damping_rate = 0.5, corrections = 3)
+    end
+    out["step point mirror merged φ"] = _host(solp.phi.data)
+    bslLD.es_sync_free!((pm, elp), gpd, solverp)
+    out["step point mirror merged Δf_i"] = Δ(shp.dist.data, fp0)
+    gp = bslLD._es_geometry(gpd, solp.phi.data, solverp)
+    rp = bslLD.backend_array([sin(1.3i + 0.7j) * cos(0.9l + 0.4i) for i in eachindex(xd), j in 1:Np, l in 1:Np])
+    Wp = solverp.pcache[].W
+    Wp isa bslLD._ESModeOps || error("the point-mirror stage preconditioner is not mode-symmetric")
+    out["step point mirror preconditioner"] = _host(bslLD._es_precondition(rp, Wp, gp))
     return out
 end
 

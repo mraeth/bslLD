@@ -64,6 +64,31 @@ pmf_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
             # the extended density is the point image of the half-box density
             @test pmf_rel(bslLD._charge_density(spm, gd, 0.0), bslLD._charge_density(sd, gd, 0.0)) < 1e-13
         end
+        @testset "v⊥ pairs (PM_PAIR_VPERP), even and odd v grids" begin
+            oldp = bslLD.PM_PAIR_VPERP[]
+            try
+                for Nv in (7, 8), pair in (true, false)
+                    bslLD.PM_PAIR_VPERP[] = pair
+                    g7 = pmf_grids(; Nv)
+                    gh7, gd7 = g7[1], g7[2]
+                    n7 = length(gh7.xaxes[1])
+                    spm, sh, sd = pmf_state(g7...)
+                    bslLD.push_free!(spm, gd7, 0.6, 1; phase = 0.4)
+                    bslLD.push_free!(sd, gd7, 0.6, 1; phase = 0.4)
+                    @test pmf_rel(sh.dist.data, sd.dist.data[1:n7, :, :, :, :, :]) < 1e-13
+                    t1 = bslLD._kinetic_time(sd, gd7, 0.4, 0.3, 0.75, 0.5)
+                    t2 = bslLD._kinetic_time(sd, gd7, 0.4, 0.7, 0.25, 0.5)
+                    nm = bslLD._fused_advect_x!(spm, gd7, (t1, t2); density_after = 1)
+                    nd = bslLD._fused_advect_x!(sd, gd7, (t1, t2); density_after = 1)
+                    @test pmf_rel(sh.dist.data, sd.dist.data[1:n7, :, :, :, :, :]) < 1e-13
+                    @test pmf_rel(nm, nd) < 1e-13
+                    nvp = size(sh.dist.data, 4)            # v nodes per axis (the grid includes both ends)
+                    @test size(bslLD._pm(spm).fbuf[].sd, 4) == (pair ? (nvp^2 + 1) ÷ 2 : nvp)
+                end
+            finally
+                bslLD.PM_PAIR_VPERP[] = oldp
+            end
+        end
         @testset "moment predictor = the doubled-box predictor" begin
             spm, sh, sd = pmf_state(gh, gd, L, Ly, Lz)
             dt, phase = 0.25, 0.3
@@ -80,6 +105,43 @@ pmf_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
             @test pmf_rel(bslLD._predict_density(Pm, E, g), bslLD._predict_density(Pd, E, g)) < 1e-12
             Jm, Jd = bslLD._predict_density_jacobian(Pm, E, g), bslLD._predict_density_jacobian(Pd, E, g)
             @test pmf_rel(Jm(E), Jd(E)) < 1e-12
+        end
+        @testset "mode-symmetric preconditioners (ES_MODE_SYMMETRY) = all modes" begin
+            μ, dt, phase = 1 / 3670, 0.05, 0.3
+            spm, sh, sd = pmf_state(gh, gd, L, Ly, Lz; ε = 1e-3)
+            ni = bslLD._species_density(sd, gd, 0.0)
+            el = bslLD.Species(bslLD.FullDK(gd, ni; T_e = 1.0, Nv = 16); q = -1.0, m = μ)
+            xd = collect(gd.xaxes[1])
+            r = randn(size(ni))
+            θ = 0.5 + 0.5dt
+            oldm = bslLD.ES_MODE_SYMMETRY[]
+            try
+                for (ions, point) in ((spm, true), (sd, false))
+                    species = (ions, el)
+                    @test bslLD._es_point_symmetric(species) == point
+                    solver = bslLD.ESChargeForm(; variable_coefficients = true, precondition_every = 2)
+                    g = bslLD._es_geometry(gd, ni, solver)
+                    r̂ = bslLD._es_fft(r, g)
+                    bslLD.ES_MODE_SYMMETRY[] = true
+                    Wr = bslLD._es_reused_preconditioner(species, gd, solver, g, dt, phase, θ, size(ni))
+                    @test Wr isa bslLD._ESModeOps
+                    @test size(Wr.W, 3) == (point ? 4 : 5)            # 9 non-Nyquist modes of 4 × 4: 5 conj classes, 4 with P
+                    bslLD.ES_MODE_SYMMETRY[] = false
+                    ops = bslLD._es_operators(species, gd, solver, g, dt, phase)
+                    Wf = bslLD._es_inverses(ops.A .+ ops.P ./ θ, g)
+                    a, b = bslLD._es_batched_apply(Wr, r̂), bslLD._es_batched_apply(Wf, r̂)
+                    @test maximum(abs, a .- b) / maximum(abs, b) < 1e-10
+                    md = bslLD._drift_species(species)
+                    cp = solver.w * md.m / gd.b0^2
+                    bslLD.ES_MODE_SYMMETRY[] = true
+                    Qr = bslLD._es_reused_qn_preconditioner(md, gd, solver, g, phase, cp, size(ni); point)
+                    Qf = bslLD._es_qn_preconditioner(md, gd, g, phase, cp)
+                    a, b = bslLD._es_batched_apply(Qr, r̂), bslLD._es_batched_apply(Qf, r̂)
+                    @test maximum(abs, a .- b) / maximum(abs, b) < 1e-10
+                end
+            finally
+                bslLD.ES_MODE_SYMMETRY[] = oldm
+            end
         end
         @testset "steps with FullDK electrons = the doubled box" begin
             μ, dt = 1 / 3670, 0.05

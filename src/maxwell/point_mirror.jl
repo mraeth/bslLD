@@ -139,6 +139,14 @@ end
 # --- x_push = :fourier ----------------------------------------------------------------------------------------------
 # One slice along v∥ of the half box (N1, N2, N3, n1, n2) → the doubled x line (Nd = 2N1 − 2): node i > N1 is the image of
 # half node 2N1 − i at −x2 with v⊥ reversed (the v⊥ grids are symmetric, so −v⊥ is the reversed index).
+#
+# v⊥ pairs (`PM_PAIR_VPERP[]`, default true). With the v⊥ nodes of a slice flattened to c = a + n1 (b − 1) (nv = n1 n2 of
+# them), −v⊥ is c' = nv + 1 − c. The doubled-box state is point-symmetric, F(x, y, v⊥) = F(−x, −y, −v⊥), and the shift commutes
+# with P, so the shifted line of c already holds the shifted line of c' on its image half: half node h at c' is doubled node
+# −x_h (index mod(1 − h, Nd) + 1) at −y on the line of c. Only the representatives c ≤ nr = ⌈nv/2⌉ are transformed (half
+# the FFT and table work, and half the buffer); the self-paired c = (nv + 1)/2 (v⊥ = 0, nv odd) is its own image.
+const PM_PAIR_VPERP = Ref(true)
+
 @kernel function _pm_extend_slice_kernel!(sd, @Const(hs), N1, N2, n1, n2)
     i, j, k, a, b = @index(Global, NTuple)
     if i <= N1
@@ -148,16 +156,41 @@ end
     end
 end
 
+# The representatives c ≤ nr of one slice (hs: (N1, N2, N3, nv)) on the doubled line (sd: (Nd, N2, N3, nr)).
+@kernel function _pm_extend_pairs_kernel!(sd, @Const(hs), N1, N2, nv)
+    i, j, k, c = @index(Global, NTuple)
+    if i <= N1
+        @inbounds sd[i, j, k, c] = hs[i, j, k, c]
+    else
+        @inbounds sd[i, j, k, c] = hs[2N1 - i, mod(1 - j, N2) + 1, k, nv + 1 - c]
+    end
+end
+
+# Back to the half box: c ≤ nr from nodes 1 … N1 of its own line, c > nr from the image half of the line of nv + 1 − c.
+@kernel function _pm_restrict_pairs_kernel!(hs, @Const(sd), Nd, N2, nv, nr)
+    h, j, k, c = @index(Global, NTuple)
+    if c <= nr
+        @inbounds hs[h, j, k, c] = sd[h, j, k, c]
+    else
+        @inbounds hs[h, j, k, c] = sd[mod(1 - h, Nd) + 1, mod(1 - j, N2) + 1, k, nv + 1 - c]
+    end
+end
+
 # The extended slice, its real-to-complex buffer and plans, the density transform on the doubled x grid, and the
-# wavenumbers of the doubled box (x1) and of the half box (x2, x3) for the shift tables.
+# wavenumbers of the doubled box (x1) and of the half box (x2, x3) for the shift tables. With v⊥ pairs the slice buffers hold
+# the nr representatives only.
 function _pm_fused_buffers(m::PointMirrorKinetic)
-    m.fbuf[] !== nothing && return m.fbuf[]
+    pair = PM_PAIR_VPERP[]
+    m.fbuf[] !== nothing && m.fbuf[].pair == pair && return m.fbuf[]
+    m.fbuf[] = nothing
     f = m.inner.dist
     DT = eltype(f.data)
     sz = size(f.data)
     Nd = length(m.gd.xaxes[1])
     dsz = (Nd, sz[2:end]...)                                 # the extended f (never allocated whole)
-    ssz = dsz[1:end-1]                                       # one extended slice
+    nv = sz[4] * sz[5]
+    nr = (nv + 1) ÷ 2
+    ssz = pair ? (dsz[1:3]..., nr) : dsz[1:end-1]            # one extended slice (its representatives with pairs)
     csz = (Nd ÷ 2 + 1, Base.tail(ssz)...)
     sd = similar(f.data, DT, ssz)
     buf = similar(f.data, Complex{DT}, csz)
@@ -170,20 +203,24 @@ function _pm_fused_buffers(m::PointMirrorKinetic)
     k1 = similar(f.data, DT, Nd)
     copyto!(k1, DT.((2pi / (Nd * m.gd.delta[1])) .* fftfreq(Nd, Nd)))
     plan = (kx = (k1, hp.kx[2], hp.kx[3]), vaxes = hp.vaxes)
-    m.fbuf[] = (; sd, buf, fwd, inv, nhat, n, dinv, plan, dsz, csz = (csz..., sz[end]), nslice = sz[end])
+    m.fbuf[] = (; sd, buf, fwd, inv, nhat, n, dinv, plan, dsz, csz = (csz[1:3]..., sz[4:end]...), nslice = sz[end], pair,
+                nv, nr)
     return m.fbuf[]
 end
 
 # Free streaming of the half-box species by the composition of `shifts` (as `_fused_advect_x!`): per slice along v∥,
 # extend to the doubled x line, one forward real-to-complex FFT over (x1, x2, x3), the doubled-box shift tables, one inverse,
-# restrict to nodes 1 … N1. With `density_after = m > 0`, returns the density on the doubled box after the first m shifts.
+# restrict to nodes 1 … N1 (with v⊥ pairs: the representatives only, both halves written back). With `density_after = m > 0`,
+# returns the density on the doubled box after the first m shifts (with pairs: reduced over the representatives, the
+# self-paired one at weight ½, then n = n_r + P n_r).
 function _pm_fused_advect!(m::PointMirrorKinetic, shifts; density_after::Int = 0)
     sp, gh = m.inner, m.gh
     f = sp.dist
     DT = eltype(f.data)
     fb = _pm_fused_buffers(m)
-    N1, N2 = size(f.data, 1), size(f.data, 2)
+    N1, N2, N3 = size(f.data, 1), size(f.data, 2), size(f.data, 3)
     n1, n2 = size(f.data, 4), size(f.data, 5)
+    Nd = fb.dsz[1]
     N = prod(fb.dsz[1:3])
     vdirs = _default_vdirs(gh)
     Cs = map(s -> _shift_coefficients(sp, gh, s, vdirs), Tuple(shifts))
@@ -192,20 +229,39 @@ function _pm_fused_advect!(m::PointMirrorKinetic, shifts; density_after::Int = 0
     D === nothing || fill!(fb.nhat, zero(eltype(fb.nhat)))
     nvs = size(T[1], 2) ÷ fb.nslice
     be = get_backend(f.data)
-    ext! = _pm_extend_slice_kernel!(be)
-    for i in 1:fb.nslice
-        hs = _last_slice(f.data, i)
-        cols = (i-1)*nvs+1:i*nvs
-        ext!(fb.sd, hs, N1, N2, n1, n2; ndrange = size(fb.sd))
-        _mul!(fb.buf, fb.fwd, fb.sd)
-        D === nothing || _reduce_density!(fb.nhat, fb.buf, map(t -> view(t, :, cols), D), 3)
-        _multiply_tables!(fb.buf, map(t -> view(t, :, cols), T), 3)
-        _mul!(fb.sd, fb.inv, fb.buf)
-        hs .= view(fb.sd, 1:N1, :, :, :, :)
+    if fb.pair
+        nv, nr = fb.nv, fb.nr
+        nv == nvs || error("point mirror: v⊥ nodes per slice $nvs ≠ n1 n2 = $nv")
+        D === nothing || isodd(nv) && (view(D[1], :, nr:nv:size(D[1], 2)) .*= DT(1 / 2))   # the self-paired v⊥ = 0
+        ext! = _pm_extend_pairs_kernel!(be)
+        res! = _pm_restrict_pairs_kernel!(be)
+        for i in 1:fb.nslice
+            hs = reshape(_last_slice(f.data, i), N1, N2, N3, nv)
+            cols = (i-1)*nvs+1:(i-1)*nvs+nr
+            ext!(fb.sd, hs, N1, N2, nv; ndrange = size(fb.sd))
+            _mul!(fb.buf, fb.fwd, fb.sd)
+            D === nothing || _reduce_density!(fb.nhat, fb.buf, map(t -> view(t, :, cols), D), 3)
+            _multiply_tables!(fb.buf, map(t -> view(t, :, cols), T), 3)
+            _mul!(fb.sd, fb.inv, fb.buf)
+            res!(hs, fb.sd, Nd, N2, nv, nr; ndrange = size(hs))
+        end
+    else
+        ext! = _pm_extend_slice_kernel!(be)
+        for i in 1:fb.nslice
+            hs = _last_slice(f.data, i)
+            cols = (i-1)*nvs+1:i*nvs
+            ext!(fb.sd, hs, N1, N2, n1, n2; ndrange = size(fb.sd))
+            _mul!(fb.buf, fb.fwd, fb.sd)
+            D === nothing || _reduce_density!(fb.nhat, fb.buf, map(t -> view(t, :, cols), D), 3)
+            _multiply_tables!(fb.buf, map(t -> view(t, :, cols), T), 3)
+            _mul!(fb.sd, fb.inv, fb.buf)
+            hs .= view(fb.sd, 1:N1, :, :, :, :)
+        end
     end
     KernelAbstractions.synchronize(be)
     D === nothing && return nothing
     _mul!(fb.n, fb.dinv, fb.nhat)
+    fb.pair && return (fb.n .+ fb.n[m.ixr, m.iy, :]) .* DT(prod(gh.delta[4:6]))
     return fb.n .* DT(prod(gh.delta[4:6]))
 end
 
@@ -232,3 +288,7 @@ function _pm_periodic_predictor(m::PointMirrorKinetic, dt, phase, order::Integer
     return _MomentPredictor(reshape(Md, prod(xd), :), xd, R(gh.Bdir, eas * p½), mons, R(gh.Bdir, -eas * (p¾ - p½)),
                             eas * dt, vth * dt / 2, nothing)
 end
+
+# The point-mirror species makes the stage and quasineutrality preconditioners point-symmetric (es_charge_form.jl,
+# `_es_mode_map`): only a quarter of the (k2, k3) modes are built and inverted.
+_es_point_symmetric_species(sp::PointMirrorSpecies) = true

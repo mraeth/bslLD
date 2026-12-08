@@ -320,7 +320,7 @@ _species_density(sp, grid, phase) = _charge_density(sp, grid, phase) ./ sp.q
 
 # n̄ operators of all Fourier indices, (A, P) as host arrays (N1, N1, modes), P = w m_d ∇⊥·(n̄_d ∇⊥)/b0².
 # The x1 parts that do not depend on the index (D n̄ D, the E×B diagonal) are formed once per species.
-function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, phase)
+function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, phase; sel = nothing)
     ns = [_to_host(_es_mean_x(_species_density(sp, grid, _stage_phase(sp, grid, dt, phase)), g)) for sp in species]
     d = findfirst(is_drift, collect(species))
     md = _drift_species(species)
@@ -338,7 +338,7 @@ function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, 
     DnDd = De * (ns[d] .* D)
     Nd = _es_diag(ns[d])
     Ad = (a = _adiabatic_coef(solver); a === nothing ? nothing : _es_diag(a))     # Boltzmann ions: P − diag(n0/T)
-    modes = vec(g.k)
+    modes = sel === nothing ? vec(g.k) : vec(g.k)[sel]     # `sel`: only these modes (linear indices), in this order
     # G(k3) depends on k3 only (one value per x3 Fourier index, not per mode)
     Gs = Dict(k3 => _streaming_factor(_drift_species(species), k3, dt, solver) for k3 in unique(last.(modes)))
     A = zeros(ComplexF64, N1, N1, length(modes))
@@ -390,17 +390,17 @@ _es_Z(g::_ESGeometry, J) = reduce(hcat, [g.uh[a] for a in eachindex(g.uh) if g.w
 # The solution operators W = (Π⊥ M Π⊥ + cΠ)⁻¹ Π⊥ (0 at Nyquist indices) of the host operators M (N1, N1, modes),
 # on the backend of the geometry: LAPACK per index on the host; on a device M is uploaded, the Galerkin matrices
 # are formed there (`_es_galerkin`) and a batched Gauss–Jordan kernel solves them.
-function _es_inverses(M::Array{<:Complex,3}, g::_ESGeometry)
+function _es_inverses(M::Array{<:Complex,3}, g::_ESGeometry; sel = nothing)
     if g.Dd isa Array
         W = zeros(ComplexF64, size(M))
-        I = vec(CartesianIndices(g.k))
+        I = sel === nothing ? vec(CartesianIndices(g.k)) : vec(CartesianIndices(g.k))[sel]
         Threads.@threads for m in eachindex(I)
             Fm = _es_factor(M[:, :, m], _es_Z(g, I[m]), g.nyquist[I[m]])
             Fm === nothing || (W[:, :, m] .= Fm[1] \ Fm[2])
         end
         return W
     end
-    G, Wd = _es_galerkin(_on(g.Dd, M), g)
+    G, Wd = _es_galerkin(_on(g.Dd, M), g; sel)
     _es_gauss_jordan!(G, Wd)
     return Wd
 end
@@ -409,12 +409,13 @@ end
 # Π = Σ_a w_a u_a u_aᵀ with the geometry's vectors u and weights w (periodic: zigzag, and the constant at k2 = 0;
 # walls: the wall nodes), c = max|M| per index, and
 # Π⊥MΠ⊥ = M − ΠM − MΠ + ΠMΠ. At Nyquist indices (identity, 0), so that the solve gives W = 0 there.
-function _es_galerkin(M, g::_ESGeometry)
+function _es_galerkin(M, g::_ESGeometry; sel = nothing)
     N = size(M, 1)
     u = map(v -> reshape(v, N, 1, 1), g.u)
     ut = map(v -> reshape(v, 1, N, 1), g.u)
-    w = map(x -> x isa Number ? x : reshape(x, 1, 1, :), g.w)
-    keep = reshape(g.keep, 1, 1, :)
+    pick(x) = sel === nothing ? reshape(x, 1, 1, :) : reshape(vec(x)[_on(g.Dd, sel)], 1, 1, :)   # per-mode data of `sel`
+    w = map(x -> x isa Number ? x : pick(x), g.w)
+    keep = pick(g.keep)
     Id = _on(g.Dd, reshape(_es_diag(ones(ComplexF64, N)), N, N, 1))
     A = eachindex(u)
     r = map(a -> sum(u[a] .* M; dims = 1), A)                 # u_aᵀ M, (1, N, modes)
@@ -506,6 +507,87 @@ function _es_batched_apply(W, x̂)
     Y = similar(X)
     be = get_backend(X)
     _es_batched_matvec_kernel!(be)(Y, W, X; ndrange = size(X))
+    KernelAbstractions.synchronize(be)
+    return reshape(Y, size(x̂))
+end
+
+# --- Mode symmetries of the reused preconditioners ---------------------------------------------------------------------
+# The n̄ operators M(k2, k3) of the reused preconditioners (`precondition_every > 1`, variable coefficients: they only
+# precondition GMRES) are built and inverted for representative modes only:
+#   - reality, on any box: M(−k2, −k3) = conj M(k2, k3) (the only complex coefficient is i k2 of the E×B term; G(k3) is real
+#     and even), so W(−k) = conj W(k);
+#   - point symmetry (point-mirror walls, point_mirror.jl; periodic x1): n̄(x1) is even about x1 = 0, R D R = −D for the
+#     reflection R: x1 → −x1, so M(−k2, k3) = R M(k2, k3) R and W(−k2, k3) = R W R, W(k2, −k3) = conj(R W R).
+# The Galerkin projection (zigzag, constant at k2 = 0) and c = max|M| are invariant under both. The four maps form a
+# Klein group, so with rep = t(m) for a map t, W(m) = t(W(rep)). `ES_MODE_SYMMETRY[] = false` builds all modes.
+const ES_MODE_SYMMETRY = Ref(true)
+
+_es_point_symmetric(species) = any(_es_point_symmetric_species, species)
+_es_point_symmetric_species(sp) = false
+
+# Representatives (linear mode indices of g.k), and per mode its representative's position (0 at Nyquist modes, where
+# W = 0) and the map (bit 1: conj, bit 2: reflect x1); host vectors.
+function _es_mode_map(g::_ESGeometry, point::Bool)
+    sz = size(g.k)
+    L = LinearIndices(sz)
+    neg(J, flip) = CartesianIndex(ntuple(d -> flip[d] ? mod(-(J[d] - 1), sz[d]) + 1 : J[d], length(sz)))
+    all2 = ntuple(_ -> true, length(sz))
+    # (flip per axis, map) of the group elements: identity, conj (−k2, −k3), and with point symmetry reflect (−k2, k3) and
+    # conj ∘ reflect (k2, −k3)
+    els = [(ntuple(_ -> false, length(sz)), 0), (all2, 1)]
+    point && push!(els, (ntuple(d -> d == 1, length(sz)), 2), (ntuple(d -> d != 1, length(sz)), 3))
+    repof = zeros(Int, length(L))
+    flag = zeros(Int8, length(L))
+    for J in CartesianIndices(sz)
+        g.nyquist[J] && continue                          # W = 0 (the map keeps Nyquist modes Nyquist)
+        best, bf = L[J], 0
+        for (fl, t) in els
+            l = L[neg(J, fl)]
+            l < best && (best = l; bf = t)
+        end
+        repof[L[J]] = best
+        flag[L[J]] = bf
+    end
+    reps = sort(unique(filter(>(0), repof)))
+    pos = Dict(r => i for (i, r) in enumerate(reps))
+    return (; reps, rep = [r == 0 ? 0 : pos[r] for r in repof], flag, point)
+end
+
+# Solution operators of the representatives with the map of every mode (applied by `_es_batched_apply`).
+struct _ESModeOps{W,I,F}
+    W::W          # (N1, N1, representatives)
+    rep::I        # representative of each mode (position in W)
+    flag::F       # bit 1: conj, bit 2: reflect x1
+    rix::I        # x1 → −x1 (periodic)
+end
+function _es_mode_ops(Wr, mm, g::_ESGeometry)
+    N1 = size(Wr, 1)
+    return _ESModeOps(Wr, _on(g.Dd, Int32.(mm.rep)), _on(g.Dd, mm.flag), _on(g.Dd, Int32[mod(-(i - 1), N1) + 1 for i in 1:N1]))
+end
+
+@kernel function _es_mode_matvec_kernel!(y, W, x, rep, flag, rix)
+    i, m = @index(Global, NTuple)
+    r = rep[m]
+    acc = zero(eltype(y))
+    if r != 0                                             # 0: Nyquist mode, W = 0
+        f = flag[m]
+        refl = (f & Int8(2)) != 0
+        cj = (f & Int8(1)) != 0
+        ii = refl ? rix[i] : Int32(i)
+        for j in axes(W, 2)
+            jj = refl ? rix[j] : Int32(j)
+            w = W[ii, jj, r]
+            acc += (cj ? conj(w) : w) * x[j, m]
+        end
+    end
+    y[i, m] = acc
+end
+
+function _es_batched_apply(W::_ESModeOps, x̂)
+    X = reshape(x̂, size(x̂, 1), :)
+    Y = similar(X)
+    be = get_backend(X)
+    _es_mode_matvec_kernel!(be)(Y, W.W, X, W.rep, W.flag, W.rix; ndrange = size(X))
     KernelAbstractions.synchronize(be)
     return reshape(Y, size(x̂))
 end
@@ -631,7 +713,8 @@ function es_quasineutral_phi!(sol::FieldSolution, species, grid::Grid, solver::E
     ρs = charge === nothing ? map(_ -> nothing, species) : charge     # per species: given charge density or nothing
     ρ = sum(c === nothing ? _charge_density(sp, grid, phase) : c for (sp, c) in zip(species, ρs)) .+ _fixed_charge(solver, g)
     reuse = solver.variable_coefficients && solver.krylov && solver.precondition_every > 1
-    W = reuse ? _es_reused_qn_preconditioner(md, grid, solver, g, phase, cp, size(sol.phi.data)) :
+    W = reuse ? _es_reused_qn_preconditioner(md, grid, solver, g, phase, cp, size(sol.phi.data);
+                                             point = _es_point_symmetric(species)) :
                 _es_qn_preconditioner(md, grid, g, phase, cp, _adiabatic_coef(solver))
     if solver.variable_coefficients
         nd = _species_density(md, grid, phase)
@@ -709,29 +792,35 @@ end
 
 # Solution operators of the n̄ polarisation operator cp ∇⊥·(n̄(x1) ∇⊥) per (k2, k3): the quasineutrality solve itself
 # without variable coefficients, its GMRES preconditioner with them. One dense N1 × N1 inverse per mode (∝ N1³).
-function _es_qn_preconditioner(md, grid, g, phase, cp, a = nothing)
+function _es_qn_preconditioner(md, grid, g, phase, cp, a = nothing; sel = nothing)
     n = _to_host(_es_mean_x(_species_density(md, grid, phase), g))
-    Pm = zeros(ComplexF64, length(n), length(n), length(g.k))
+    ks = sel === nothing ? vec(g.k) : vec(g.k)[sel]
+    Pm = zeros(ComplexF64, length(n), length(n), length(ks))
     DnD = g.De * (n .* g.D)
     Nd = _es_diag(n)
     Ad = a === nothing ? nothing : _es_diag(a)
-    for (m, k) in enumerate(vec(g.k))
+    for (m, k) in enumerate(ks)
         Pm[:, :, m] .= cp .* (DnD .- k[1]^2 .* Nd)
         Ad === nothing || (Pm[:, :, m] .-= Ad)
     end
-    return _es_inverses(Pm, g)
+    return _es_inverses(Pm, g; sel)
 end
 
 # The same, rebuilt every `solver.precondition_every` calls (and when cp or the field size change) and reused in between, as
 # _es_reused_preconditioner: with variable coefficients it only preconditions GMRES, which meets `rtol` with any of them.
-function _es_reused_qn_preconditioner(md, grid, solver, g, phase, cp, sz)
+function _es_reused_qn_preconditioner(md, grid, solver, g, phase, cp, sz; point = false)
     key = (cp, sz)
     c = solver.qcache[]
     if c !== nothing && c.key == key && c.age < solver.precondition_every
         solver.qcache[] = (key = key, W = c.W, age = c.age + 1)
         return c.W
     end
-    W = _es_qn_preconditioner(md, grid, g, phase, cp, _adiabatic_coef(solver))
+    if ES_MODE_SYMMETRY[]
+        mm = _es_mode_map(g, point && !g.wall)
+        W = _es_mode_ops(_es_qn_preconditioner(md, grid, g, phase, cp, _adiabatic_coef(solver); sel = mm.reps), mm, g)
+    else
+        W = _es_qn_preconditioner(md, grid, g, phase, cp, _adiabatic_coef(solver))
+    end
     solver.qcache[] = (key = key, W = W, age = 1)
     return W
 end
@@ -746,8 +835,14 @@ function _es_reused_preconditioner(species, grid, solver, g, dt, phase, θ, sz)
         solver.pcache[] = (key = key, W = c.W, age = c.age + 1)
         return c.W
     end
-    ops = _es_operators(species, grid, solver, g, dt, phase)
-    W = _es_inverses(ops.A .+ ops.P ./ θ, g)
+    if ES_MODE_SYMMETRY[]
+        mm = _es_mode_map(g, _es_point_symmetric(species) && !g.wall)
+        ops = _es_operators(species, grid, solver, g, dt, phase; sel = mm.reps)
+        W = _es_mode_ops(_es_inverses(ops.A .+ ops.P ./ θ, g; sel = mm.reps), mm, g)
+    else
+        ops = _es_operators(species, grid, solver, g, dt, phase)
+        W = _es_inverses(ops.A .+ ops.P ./ θ, g)
+    end
     solver.pcache[] = (key = key, W = W, age = 1)
     return W
 end
