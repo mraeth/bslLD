@@ -19,19 +19,27 @@ end
     return vdims, dv, xsize
 end
 
+# Moments Σ_v f w(v) Δv for weight vectors w as one matrix product of f, viewed as (x points) × (v points), with the
+# weights (v points) × (moments): no temporary the size of f (`sum(f .* v; dims)` made one per moment, 28 GiB per
+# component for the case's ion f at N_z = 16). Equal to the broadcast sums to round-off (summation order).
+_v_weight(v::AbstractVector, d, sv) = vec(reshape(v, ntuple(k -> k == d ? length(v) : 1, length(sv))) .*
+                                          ones(eltype(v), sv))
+
+function _v_moments(f::AbstractArray, NX, W::AbstractMatrix, dv)
+    xsize = size(f)[1:NX]
+    out = reshape(f, prod(xsize), :) * copyto!(similar(f, eltype(f), size(W)), W)
+    out .*= dv
+    return [reshape(out[:, j], xsize) for j in axes(W, 2)]
+end
+
 function _current_arrays(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    vdims, dv, xsize = _moment_setup(f, grid)
-    return ntuple(
-        a -> begin
-            v = backend_array(collect(grid.vaxes[a]))
-            vshape = ntuple(k -> k == NX + a ? length(v) : 1, Val(NXNV))
-            reshape(sum(f.data .* reshape(v, vshape), dims = vdims) * dv, xsize)
-        end,
-        Val(NV),
-    )
+    _, dv, _ = _moment_setup(f, grid)
+    sv = size(f.data)[NX+1:end]
+    W = reduce(hcat, [_v_weight(collect(DT, grid.vaxes[a]), a, sv) for a in 1:NV])
+    return Tuple(_v_moments(f.data, NX, W, dv))
 end
 
 function compute_current(
@@ -56,20 +64,11 @@ function _momentum_tensor_arrays(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    vdims, dv, xsize = _moment_setup(f, grid)
-    return [
-        begin
-            va = backend_array(collect(grid.vaxes[a]))
-            vb = backend_array(collect(grid.vaxes[b]))
-            vashape = ntuple(k -> k == NX + a ? length(va) : 1, Val(NXNV))
-            vbshape = ntuple(k -> k == NX + b ? length(vb) : 1, Val(NXNV))
-            reshape(
-                sum(f.data .* reshape(va, vashape) .* reshape(vb, vbshape), dims = vdims) *
-                dv,
-                xsize,
-            )
-        end for a = 1:NV, b = 1:NV
-    ]
+    _, dv, _ = _moment_setup(f, grid)
+    sv = size(f.data)[NX+1:end]
+    w = [_v_weight(collect(DT, grid.vaxes[a]), a, sv) for a in 1:NV]
+    m = _v_moments(f.data, NX, reduce(hcat, [w[a] .* w[b] for a = 1:NV for b = 1:NV]), dv)
+    return [m[(a-1)*NV+b] for a = 1:NV, b = 1:NV]
 end
 
 function compute_momentum_tensor(

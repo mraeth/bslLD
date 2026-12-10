@@ -84,11 +84,11 @@ end
 @inline _ep_fma_block(acc::NTuple{NB,T}, fv, Wt, j0, iv, nj) where {NB,T} =
     ntuple(b -> j0 + b <= nj ? muladd(fv, @inbounds(Wt[j0+b, iv]), acc[b]) : acc[b], Val(NB))
 
-# out[c, col[j0 + b]] = scale Σ_iv F[c, off_k + iv] Wt[j0 + b, iv] for the block k = 1, 2, … (second index) of NB
+# out[c0 + c, col[j0 + b]] = scale Σ_iv F[c, off_k + iv] Wt[j0 + b, iv] for the block k = 1, 2, … (second index) of NB
 # weight rows j0 + 1 … j1 (all with the same v∥ power, i.e. offset off_k into F): F is read once per block, the NB sums
 # stay in registers; all blocks in one launch.
 @kernel function _ep_moments_kernel!(out, @Const(F), @Const(Wt), @Const(boff), @Const(bj0), @Const(bj1), @Const(col), nv,
-                                     scale, ::Val{NB}) where {NB}
+                                     scale, c0, ::Val{NB}) where {NB}
     c, k = @index(Global, NTuple)
     off, j0, j1 = boff[k], bj0[k], bj1[k]
     acc = ntuple(_ -> zero(eltype(out)), Val(NB))
@@ -96,18 +96,18 @@ end
         acc = _ep_fma_block(acc, F[c, off+iv], Wt, j0, iv, j1)
     end
     for b in 1:NB
-        j0 + b <= j1 && (out[c, col[j0+b]] = scale * acc[b])
+        j0 + b <= j1 && (out[c0+c, col[j0+b]] = scale * acc[b])
     end
 end
 
 @inline _ep_pow_block(acc::NTuple{R,T}, fv, w) where {R,T} = ntuple(r -> muladd(fv, w^(r - 1), acc[r]), Val(R))
 
-# G[c, i, r] = Σ_k w3[k]^(r−1) f[c, i, k]: the v∥ powers 0 … R − 1, one pass over f.
-@kernel function _ep_vpar_kernel!(G, @Const(f), @Const(w3), ::Val{R}) where {R}
+# G[c, i, r] = Σ_k w3[k]^(r−1) f[c0 + c, i, k]: the v∥ powers 0 … R − 1 of the x points c0 + 1, …, one pass over f.
+@kernel function _ep_vpar_kernel!(G, @Const(f), @Const(w3), c0, ::Val{R}) where {R}
     c, i = @index(Global, NTuple)
     acc = ntuple(_ -> zero(eltype(G)), Val(R))
     for k in 1:size(f, 3)
-        acc = _ep_pow_block(acc, f[c, i, k], w3[k])
+        acc = _ep_pow_block(acc, f[c0+c, i, k], w3[k])
     end
     for r in 1:R
         G[c, i, r] = acc[r]
@@ -144,10 +144,6 @@ function _ep_moments_packed(sp::KineticSpecies, grid::Grid, phase, mons, wfuns =
     nm, nk = length(mons), length(wfuns)
     rmax = maximum(α -> α[3], mons)
     be = get_backend(f)
-    G = similar(f, nx, n12, rmax + 1)
-    _ep_vpar_kernel!(be)(G, reshape(f, nx, n12, n3), _on(f, w[3]), Val(rmax + 1); ndrange = (nx, n12))
-    KernelAbstractions.synchronize(be)
-    G2 = reshape(G, nx, :)
     # weight rows sorted by the v∥ power r, in blocks of NB with one r each; col: row → output column
     rows = [(r, i, j) for r in 0:rmax for i in 1:nk for j in 1:nm if mons[j][3] == r]
     Wh = zeros(length(rows), n12)
@@ -170,11 +166,29 @@ function _ep_moments_packed(sp::KineticSpecies, grid::Grid, phase, mons, wfuns =
     out = similar(f, nx, nm * nk)
     dv = prod(grid.delta[NX+1:NX+NV])
     up(a) = _on(f, a)
-    _ep_moments_kernel!(be)(out, G2, up(Wh), up(boff), up(bj0), up(bj1), up(col), n12, dv, Val(_EP_BLOCK);
-                            ndrange = (nx, length(boff)))
+    Wd, boffd, bj0d, bj1d, cold, w3 = up(Wh), up(boff), up(bj0), up(bj1), up(col), _on(f, w[3])
+    # in chunks of x points: G holds the v∥ powers of one chunk (R/n3 of f for all x at once: 5 GiB at the case size)
+    nc = cld(nx, max(1, min(MOMENT_PASS_CHUNKS[], nx)))
+    G = similar(f, nc, n12, rmax + 1)
+    G2 = reshape(G, nc, :)
+    f3 = reshape(f, nx, n12, n3)
+    for c0 in 0:nc:nx-1
+        len = min(nc, nx - c0)
+        _ep_vpar_kernel!(be)(G, f3, w3, c0, Val(rmax + 1); ndrange = (len, n12))
+        _ep_moments_kernel!(be)(out, G2, Wd, boffd, bj0d, bj1d, cold, n12, dv, c0, Val(_EP_BLOCK);
+                                ndrange = (len, length(boff)))
+    end
     KernelAbstractions.synchronize(be)
     return out
 end
+
+"""
+    MOMENT_PASS_CHUNKS
+
+`Ref(8)`: the moment pass of the ion moment predictor runs in this many chunks of x points, with the v∥-power buffer of
+one chunk (R/n_v∥ of f for all x at once). Pointwise in x: the same result. `1`: all x at once.
+"""
+const MOMENT_PASS_CHUNKS = Ref(8)
 
 # Spectral derivative on the n nodes of a v axis as the kick of the push uses it (FFT over the n nodes, period n Δv).
 function _ep_vderiv(n, dv)

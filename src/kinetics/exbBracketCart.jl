@@ -290,19 +290,65 @@ _smooth235(n) = (for p in (2, 3, 5); while n % p == 0; n ÷= p; end; end; n == 1
 const _pad_plan_cache = IdDict{Any,Any}()
 const _pad_plan_lock = ReentrantLock()
 
+"""
+    PADDED_BRACKET_BATCHES
+
+`Ref(8)`: the 3/2-padded E×B bracket (`exb_rk4!(…; dealias = :pad)`) runs on this many batches of f along its last
+(velocity) axis, with the spectrum and padded-derivative buffers of one batch (about 12 copies of f in all otherwise:
+10 GiB for the case's electrons at N_z = 16). The bracket is pointwise in the batched axis, so the result is the same
+to round-off. `1`: all of f at once.
+"""
+const PADDED_BRACKET_BATCHES = Ref(8)
+
+# Buffers and plans of the padded bracket for an array of shape `s` (a batch of f) on the backend of `fdata`.
+function _pad_plan_block(fdata, s, grid)
+    N1, N2 = s[1], s[2]
+    M = (_pad_length(N1), _pad_length(N2))
+    fh = similar(fdata, ComplexF64, s)
+    d1 = similar(fdata, ComplexF64, (M..., s[3:end]...))
+    d2 = similar(d1)
+    k1, k2 = spectral_wavenumbers(fdata, grid, 1), spectral_wavenumbers(fdata, grid, 2)
+    return PaddedBracketPlan(fh, d1, d2, (plan_fft!(fh, 1:2), plan_ifft!(fh, 1:2)),
+                             (plan_fft!(d1, 1:2), plan_ifft!(d1, 1:2)), (reshape(k1, :, 1), reshape(k2, 1, :)), M)
+end
+
+# The padded bracket of f in batches of `nb` along its last axis: one block plan per batch length (the last batch can be
+# shorter), built on first use. `k`, `M` as the block plans (for the padded gradient of g).
+struct PaddedBracketBatches{K,F,G}
+    nb::Int
+    plans::Dict{Int,Any}
+    k::K
+    M::Tuple{Int,Int}
+    fdata::F
+    grid::G
+end
+
 function _get_pad_plan(fdata::AbstractArray, grid::CartGrid)
     lock(_pad_plan_lock) do
         get!(_pad_plan_cache, fdata) do
-            N1, N2 = size(fdata, 1), size(fdata, 2)
-            M = (_pad_length(N1), _pad_length(N2))
-            fh = similar(fdata, ComplexF64)
-            d1 = similar(fdata, ComplexF64, (M..., size(fdata)[3:end]...))
-            d2 = similar(d1)
-            k1, k2 = spectral_wavenumbers(fdata, grid, 1), spectral_wavenumbers(fdata, grid, 2)
-            PaddedBracketPlan(fh, d1, d2, (plan_fft!(fh, 1:2), plan_ifft!(fh, 1:2)),
-                              (plan_fft!(d1, 1:2), plan_ifft!(d1, 1:2)), (reshape(k1, :, 1), reshape(k2, 1, :)), M)
+            n = size(fdata, ndims(fdata))
+            nbat = ndims(fdata) > length(grid.xaxes) ? min(PADDED_BRACKET_BATCHES[], n) : 1
+            nbat <= 1 && return _pad_plan_block(fdata, size(fdata), grid)
+            nb = cld(n, nbat)
+            P = _pad_plan_block(fdata, (size(fdata)[1:end-1]..., nb), grid)
+            PaddedBracketBatches(nb, Dict{Int,Any}(nb => P), P.k, P.M, fdata, grid)
         end
     end
+end
+
+_pad_block_plan!(B::PaddedBracketBatches, len) = lock(_pad_plan_lock) do
+    get!(() -> _pad_plan_block(B.fdata, (size(B.fdata)[1:end-1]..., len), B.grid), B.plans, len)
+end
+
+_last_view(a, r) = view(a, ntuple(_ -> Colon(), ndims(a) - 1)..., r)
+
+function _exb_bracket_padded!(df, f, g1, g2, B::PaddedBracketBatches)
+    n = size(f, ndims(f))
+    for a in 1:B.nb:n
+        r = a:min(a + B.nb - 1, n)
+        _exb_bracket_padded!(_last_view(df, r), _last_view(f, r), g1, g2, _pad_block_plan!(B, length(r)))
+    end
+    return df
 end
 
 """

@@ -6,6 +6,7 @@ using bslLD
     include("interpolation_test.jl")
     include("advection_test.jl")
     include("phase_table_test.jl")
+    include("memory_chunks_test.jl")
     include("lagrange_sweep_test.jl")
     include("index_test.jl")
     include("differential_operators_test.jl")
