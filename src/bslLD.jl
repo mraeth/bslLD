@@ -110,9 +110,11 @@ using PlasmaCore:
     backend_synchronize!
 
 include("kinetics/interpolation.jl")
+include("kinetics/boundaries.jl")
 include("kinetics/species.jl")
 include("kinetics/advectorCart.jl")
 include("kinetics/advectorFused.jl")
+include("kinetics/advectorPointMirror.jl")
 include("kinetics/advectorPolar.jl")
 include("kinetics/initialization.jl")
 include("kinetics/moments.jl")

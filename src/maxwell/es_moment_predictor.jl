@@ -15,7 +15,7 @@
 # truncated at |α| = order: relative error ≈ (kτ)⁴/8 at order 3 and 4, (kτ)⁶/48 at order 5 for f^* near a Maxwellian
 # (odd moments small); all axes spectrally.
 #
-# Walls (`Kinetic.xwall`, Lagrange(W) with `Mirror()` along x1): x1 reproduces the push. Per velocity point the push
+# Walls (`Kinetic(dist; boundary = Mirror(), method = Lagrange(W))` along x1): x1 reproduces the push. Per velocity point the push
 # shifts by s = κ u1, κ = vth τ/Δx1 (one sub-step, |s| ≤ 1), and evaluates f_j ← Σ_m w_m(α) f_{j−c+m−1−W/2} with
 # c = floor(s), α = s − c; before the sweep it sets the wall nodes to the mean of f(v) and f(Rv), R the reflection
 # (u1, u2) → (−u1, −u2), and fills the halo by f_{1−h}(v) = f_{1+h}(Rv), f_{N+h}(v) = f_{N−h}(Rv). For s ≥ 0 (c = 0)
@@ -24,7 +24,7 @@
 # above in (q, r), q + r ≤ order. The kick: the binomial shift of M^± misses the grid points that the push's spectral v
 # shift moves across u1 = 0, an error linear in the kick that grows with k_x (3e-3 at |k⊥| ≈ 9 on the case grid);
 # edge-correction moments with the push's spectral v derivative remove it to first order in the kick
-# (`_ep_half_weights`). Point-mirror walls (`Kinetic.point`): the image is (x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥), so the
+# (`_ep_half_weights`). Point-mirror walls (`PointMirror()` with Lagrange(W)): the image is (x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥), so the
 # partner half enters the wall and halo rows at the x2-reflected column (`_ep_xop`, `_ep_xsweep_kernel!`).
 #
 # The moments are one pass over f^* for the v∥ powers, then one kernel launch for all monomials (blocks of 16 accumulated
@@ -228,7 +228,11 @@ function _moment_predictor(sp::KineticSpecies, grid::Grid, dt, phase, order::Int
     p½ = _phase_half(sp, grid, dt, phase)
     p¾ = _kinetic_time(sp, grid, dt, phase, 0.75, 0.5).phase
     Rd = R(grid.Bdir, -eas * (p¾ - p½))
-    xw = getfield(sp, :model).xwall
+    md = getfield(sp, :model)
+    md.boundary isa PointMirror && md.method isa Fourier &&
+        throw(ArgumentError("the moment predictor of a PointMirror() Fourier species runs on the doubled box " *
+                            "(PointMirrorKinetic, point_mirror.jl)"))
+    xw = _x_wall_method(md)
     if xw === nothing
         mons = _ep_monomials(order)
         Mall = _ep_moments_packed(sp, grid, p¾, mons)
@@ -247,7 +251,7 @@ function _moment_predictor(sp::KineticSpecies, grid::Grid, dt, phase, order::Int
     Mall = _ep_moments_packed(sp, grid, p¾, mons, _ep_half_weights(R(grid.Bdir, -eas * p¾), D1, D2))
     κ = vth * dt / 2 / grid.delta[1]
     return _MomentPredictor(Mall, size(sp.dist.data)[1:NX], R(grid.Bdir, eas * p½), mons, Rd, eas * dt, vth * dt / 2,
-                            (κ = κ, a = _ep_lagrange_coeffs(W), W = W, point = getfield(sp, :model).point))
+                            (κ = κ, a = _ep_lagrange_coeffs(W), W = W, point = md.boundary isa PointMirror))
 end
 
 _ep_width(::Lagrange{W}) where {W} = W

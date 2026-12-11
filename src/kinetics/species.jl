@@ -26,22 +26,39 @@ struct Species{PDT<:AbstractFloat,M<:AbstractModel}
     end
 end
 
-# Full-orbit kinetic model (gyration in the rotating frame of the advectors). `xwall`: nothing (periodic x), or the
-# Lagrange method of the x1 advection with `Mirror()` walls on the first and last x1 node (`Kinetic(dist; x_boundary =
-# :mirror, order)`, used by the charge-form steps). `point`: the wall image is the point mirror (x1, x2, v⊥) →
-# (2x_w − x1, −x2, −v⊥) (a rotation by π about the wall line around B; `x_boundary = :point_mirror`), not the image at
-# the same x2 (`:mirror`).
-struct Kinetic{DG<:DistributionGrid,XW} <: DistributionModel
+"""
+    Kinetic(dist; boundary = Periodic(), method = default_x_method(boundary))
+
+Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with the gyration in the rotating frame of
+the advectors. `boundary` is the x1 boundary of its free streaming (`Periodic()`, `Mirror()` or `PointMirror()`, walls on
+the first and last x1 node; x2, x3 stay periodic) and `method` the interpolation of the x advection (`Fourier()` or
+`Lagrange(W)`; default `Fourier()`, and `Lagrange(8)` for `Mirror()`, which has no spectral push).
+`Kinetic(dist; x_boundary = :periodic | :mirror | :point_mirror, order = 8)`: the earlier form, walls with
+`Lagrange(order)`.
+"""
+struct Kinetic{DG<:DistributionGrid,B<:XBoundary,XM} <: DistributionModel
     dist::DG
-    xwall::XW
-    point::Bool
+    boundary::B
+    method::XM
+    function Kinetic(dist::DG, boundary::B, method::XM) where {DG<:DistributionGrid,B<:XBoundary,XM}
+        method isa Union{Fourier,Lagrange} ||
+            throw(ArgumentError("Kinetic: method must be Fourier() or Lagrange(W), got $method"))
+        boundary isa Mirror && method isa Fourier &&
+            throw(ArgumentError("Kinetic: Mirror() has no Fourier push; use Lagrange(W) or PointMirror()"))
+        return new{DG,B,XM}(dist, boundary, method)
+    end
 end
-Kinetic(dist::DistributionGrid, xwall) = Kinetic(dist, xwall, false)
-function Kinetic(dist::DistributionGrid; x_boundary::Symbol = :periodic, order::Int = 8)
+function Kinetic(dist::DistributionGrid; boundary::XBoundary = Periodic(), method = default_x_method(boundary),
+                 x_boundary::Union{Symbol,Nothing} = nothing, order::Int = 8)
+    x_boundary === nothing && return Kinetic(dist, boundary, method)
     x_boundary in (:periodic, :mirror, :point_mirror) ||
         throw(ArgumentError("x_boundary must be :periodic, :mirror or :point_mirror"))
-    return Kinetic(dist, x_boundary === :periodic ? nothing : Lagrange(order), x_boundary === :point_mirror)
+    x_boundary === :periodic && return Kinetic(dist, Periodic(), Fourier())
+    return Kinetic(dist, x_boundary === :mirror ? Mirror() : PointMirror(), Lagrange(order))
 end
+
+# The Lagrange method of an x1 wall push, or nothing (periodic x1, or the spectral point mirror).
+_x_wall_method(m::Kinetic) = m.boundary isa Periodic || m.method isa Fourier ? nothing : m.method
 
 function Species(m::Real, q::Real, model::AbstractModel)
     T = promote_type(typeof(float(m)), typeof(float(q)))
@@ -75,5 +92,5 @@ struct FirstHalf <: StepHalf end
 struct SecondHalf <: StepHalf end
 
 import PlasmaCore: backend_copy
-backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.xwall, model.point)
+backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.boundary, model.method)
 backend_copy(sp::Species) = Species(sp.m, sp.q, backend_copy(getfield(sp, :model)))

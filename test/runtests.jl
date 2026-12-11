@@ -20,6 +20,7 @@ using bslLD
     include("fused_free_test.jl")
     include("point_mirror_test.jl")
     include("point_mirror_fourier_test.jl")
+    include("point_mirror_boundary_test.jl")
     include("adiabatic_ions_test.jl")
     include("gpu_test.jl")
     include("backend_test.jl")

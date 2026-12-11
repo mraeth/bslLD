@@ -102,6 +102,16 @@ bslLD.advectX!(f, grid, simTime, 1; method = bslLD.Lagrange(8), boundary = bslLD
   the plain sum over grid points drifts at `O(Δx²)`.
 - `Mirror()` needs a `Lagrange` method, applies to spatial axes only (`advectV!` is periodic), and
   needs velocity axes symmetric about zero. All three are checked.
+- `PointMirror()`: walls on the first and last x1 node with the point-mirror image
+  `(x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥)` (a rotation by π about the wall line around `b̂ = x̂3`); x2, x3 stay periodic,
+  x2 needs a node at 0. With `Fourier()` it is exact: all x axes at once (no direction argument; x1 alone is not
+  supported), each v∥ slice extended to the doubled periodic x1 line, shifted spectrally and restricted (3x3v,
+  `b̂ = x̂3`, v⊥ grids symmetric about 0). With `Lagrange(W)` it is the `Mirror()` sweep with the halo from the line at −x2.
+
+A kinetic species carries its x boundary and method: `Kinetic(dist; boundary = Periodic(), method = Fourier())`
+(`Lagrange(8)` is the default method for `Mirror()`, which has no spectral push); `push_free!` streams with them.
+`PointMirrorKinetic(inner, gh, gd)` presents a half-box `PointMirror()` species on the doubled periodic box of the
+ES charge-form step (`maxwell/point_mirror.jl`).
 
 #### Grid for a mirror domain
 

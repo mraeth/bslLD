@@ -924,7 +924,7 @@ _es_symmetrize(sp, φ) = φ
 
 # --- Merged free streaming (`merge_free`) ---------------------------------------------------------------------------
 _can_merge(sp) = false
-_can_merge(sp::KineticSpecies) = getfield(sp, :model).xwall === nothing
+_can_merge(sp::KineticSpecies) = (md = getfield(sp, :model); md.boundary isa Periodic && md.method isa Fourier)
 _free_key(sp) = objectid(sp.dist.data)                  # the fcache key of a species (its f)
 
 # End of a step: X(dt/2) at ¾ of this step and X(dt/2) at ¼ of the next (assumed: same dt, phase + Ω dt, as `_phase_end`)

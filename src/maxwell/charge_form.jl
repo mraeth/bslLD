@@ -41,30 +41,36 @@ function _kinetic_time(sp::KineticSpecies, grid::Grid, dt, phase, at, fraction)
     return t
 end
 
-# With walls (`Kinetic.xwall`): x1 by Lagrange with `Mirror()`, sub-stepped at the same phase (the straight-line shift
-# of the half step in pieces of at most one cell, the reach of the mirror halo), then the other x axes as before. With
-# `Kinetic.point` the wall image is the point mirror (halo and wall nodes from the line at −x2).
 _free_phase(::FirstHalf) = 0.25
 _free_phase(::SecondHalf) = 0.75
 
+# By the boundary and method of the model: periodic Fourier as `advectX!` (or the fused push, `FREE_STREAMING`); the
+# spectral point mirror as `advectX!(…; boundary = PointMirror())` (all x axes at once, advectorPointMirror.jl); Lagrange walls
+# (`Mirror()`, `PointMirror()`): x1 sub-stepped at the same phase (the straight-line shift of the half step in pieces of at
+# most one cell, the reach of the mirror halo), then the other x axes by Fourier.
 function push_free!(sp::KineticSpecies, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing)
     at = _free_phase(half)
     t = _kinetic_time(sp, grid, dt, phase, at, 0.5)
-    xw = getfield(sp, :model).xwall
-    if xw === nothing
-        FREE_STREAMING[] === :fused ? _fused_advect_x!(sp, grid, (t,)) : advectX!(sp, grid, t)
-        return sp
-    end
+    md = getfield(sp, :model)
+    _push_x!(sp, grid, dt, phase, at, t, md.boundary, md.method)
+    return sp
+end
+
+_push_x!(sp, grid, dt, phase, at, t, ::Periodic, ::Fourier) =
+    FREE_STREAMING[] === :fused ? _fused_advect_x!(sp, grid, (t,)) : advectX!(sp, grid, t)
+_push_x!(sp, grid, dt, phase, at, t, ::Periodic, method) = advectX!(sp, grid, t; method)
+_push_x!(sp, grid, dt, phase, at, t, ::PointMirror, ::Fourier) = advectX!(sp, grid, t; boundary = PointMirror())
+function _push_x!(sp, grid, dt, phase, at, t, boundary::Union{Mirror,PointMirror}, method::Lagrange)
     vmax = maximum(ax -> maximum(abs, ax), grid.vaxes)
     nsub = max(1, ceil(Int, sqrt(2) * vmax * thermal_velocity(sp) * dt * 0.5 / grid.delta[1]))
     t1 = _kinetic_time(sp, grid, dt, phase, at, 0.5 / nsub)
     for _ in 1:nsub
-        advectX!(sp, grid, t1, 1; method = xw, boundary = Mirror(), yflip = getfield(sp, :model).point)
+        advectX!(sp, grid, t1, 1; method, boundary)
     end
     for d in 2:length(grid.xaxes)
         advectX!(sp, grid, t, d)
     end
-    return sp
+    return nothing
 end
 
 push_field!(sp::KineticSpecies, E::VectorField, grid::Grid, dt::Real; phase = 0) =

@@ -1,4 +1,5 @@
-# Point-mirror walls with the exact Fourier x push (PointMirrorKinetic(...; x_push = :fourier), point_mirror.jl): the half-box
+# Point-mirror walls with the exact Fourier x push (PointMirror() with Fourier(), advectorPointMirror.jl, through the
+# adapter PointMirrorKinetic, point_mirror.jl): the half-box
 # species against the periodic Fourier species of the doubled box started from the point-extended state, to round-off: one
 # and two free-streaming shifts (with the density between), the moment predictor, and coupled steps with FullDK electrons
 # (`:push` and `:moments`, with and without merged half-steps).
@@ -83,7 +84,8 @@ pmf_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
                     @test pmf_rel(sh.dist.data, sd.dist.data[1:n7, :, :, :, :, :]) < 1e-13
                     @test pmf_rel(nm, nd) < 1e-13
                     nvp = size(sh.dist.data, 4)            # v nodes per axis (the grid includes both ends)
-                    @test size(bslLD._pm(spm).fbuf[].sd, 4) == (pair ? (nvp^2 + 1) ÷ 2 : nvp)
+                    fb = bslLD._pm_fused_buffers(bslLD._get_plan(sh.dist, gh7), sh.dist, gh7)
+                    @test size(fb.sd, 4) == (pair ? (nvp^2 + 1) ÷ 2 : nvp)
                 end
             finally
                 bslLD.PM_PAIR_VPERP[] = oldp
