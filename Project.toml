@@ -33,7 +33,6 @@ Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 TaylorSeries = "6aa5eb33-94cf-58f4-a9d0-e4b2c4fc25ea"
 
 [compat]
-LinearAlgebra = "1"
 AbstractFFTs = "1.5.0"
 Adapt = "4"
 CubicSplines = "0.2.1"
@@ -62,8 +61,7 @@ Symbolics = "7.24.0"
 TaylorSeries = "0.21.9"
 
 [extras]
-LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["LinearAlgebra", "Test"]
+test = ["Test"]

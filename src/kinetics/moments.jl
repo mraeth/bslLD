@@ -106,11 +106,11 @@ compute_momentum_tensor(sp::DistSpecies, grid) = compute_momentum_tensor(sp.dist
 
 # Charge density q n and field-indexed current J (3 components, zero where there is no velocity axis) of a
 # kinetic species at gyro-phase `phase`: the physical current is q/√m times `compute_current` (velocities
-# in units of 1/√m).
-function moments_at(sp::KineticSpecies, grid::Grid, phase::Real)
+# in units of 1/√m). All arrays are returned on the host (`compute_current` collects the current).
+function moments_at(sp::KineticSpecies, grid::CartGrid, phase::Real)
     J = compute_current(sp, grid, phase)
     s = sp.q * thermal_velocity(sp)
     z = zero(J[1].data)
-    return (sp.q .* compute_density(sp.dist, grid).data,
+    return (sp.q .* collect(compute_density(sp.dist, grid).data),
             ntuple(d -> d <= length(J) ? s .* J[d].data : z, 3))
 end

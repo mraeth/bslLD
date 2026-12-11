@@ -85,6 +85,19 @@ The advection runs on the active backend (see [Backend Selection](#backend-selec
 synchronise the device; synchronise before timing it. Buffers are cached per distribution;
 `bslLD.release_advection_buffers!(f)` frees them once `f` is no longer advected.
 
+### Velocity-axis directions
+
+`advectX!`/`advectV!` take `vdirs`, a tuple with the physical direction (1–3) of each velocity axis; the
+default is `(1, …, NV)`. A drift-kinetic grid with one velocity axis along B (`Bdir = 2`) streams with
+`vdirs = (2,)`:
+
+```julia
+bslLD.advectX!(f, grid, simTime, 2; vdirs = (2,))
+```
+
+`vdirs` must hold `NV` distinct directions in 1:3 (a tuple, so that it reaches the GPU kernels); anything
+else raises an `ArgumentError`. It combines with `method` and `boundary`.
+
 ### Boundary conditions
 
 `advectX!` takes `boundary = Periodic()` (default) or `Mirror()`, a specular wall at the first and
@@ -213,6 +226,8 @@ bslLD/
 │   ├── kinetics/
 │   │   ├── distribution.jl            # DistributionGrid, compute_density/current/Pi
 │   │   ├── interpolation.jl           # arbitrary-order Lagrange weights (uniform grid)
+│   │   ├── species.jl                 # Species (mass, charge, model), Kinetic, FirstHalf/SecondHalf
+│   │   ├── species_push.jl            # push_free!, push_field! of a kinetic species
 │   │   ├── advectorCart.jl            # BSL advection (Cartesian, KernelAbstractions)
 │   │   └── advectorPolar.jl           # BSL advection (polar coordinates)
 │   ├── maxwell/
@@ -222,7 +237,9 @@ bslLD/
 │   │   ├── solvers_electrostatic.jl   # PoissonSolver, AdiabaticSolver
 │   │   ├── solvers_vacuum.jl          # EMSolverVacuum, VacuumMaxwellParams
 │   │   ├── solvers_hybrid.jl          # EMSolverDKPol, EMSolverDKNoPol
-│   │   └── cold_plasma.jl             # ColdIonFluid for linear EM benchmarks
+│   │   ├── cold_plasma.jl             # ColdIonFluid for linear EM benchmarks
+│   │   └── species_coupling.jl        # response classes (Magnetised, Drift) of a species
+│   ├── time_stepping.jl               # save_state/restore_state!/phase_advance of the trial-push protocol
 │   └── execution.jl                   # use_cpu!, use_cuda!, backend switching
 ├── examples/                          # Jupyter notebooks (landau_damping, ibw, em_cases, …)
 └── test/                              # Unit tests

@@ -817,6 +817,14 @@ end
 
 _default_vdirs(grid::CartGrid) = ntuple(identity, length(grid.vaxes))
 
+# `vdirs` is a tuple (a Vector would not reach the GPU kernels) of one distinct physical direction in 1:3 per velocity axis.
+function _check_vdirs(grid::CartGrid, vdirs)
+    NV = length(grid.vaxes)
+    (vdirs isa NTuple{NV,Int} && all(in(1:3), vdirs) && allunique(vdirs)) ||
+        throw(ArgumentError("vdirs = $vdirs: need a tuple of $NV distinct directions in 1:3"))
+    return vdirs
+end
+
 function _x_context(sp::DistSpecies, grid::CartGrid, simTime::SimulationTime, dir, plan,
                     vdirs = _default_vdirs(grid))
     DT = eltype(sp.dist.data)
@@ -940,6 +948,7 @@ function _advect_x!(
 )
     NX = length(grid.xaxes)
     all(in(1:NX), dirs) || throw(ArgumentError("advectX! direction $dirs out of 1:$NX"))
+    _check_vdirs(grid, vdirs)
     if boundary isa Mirror && method isa Lagrange
         foreach(dir -> _check_mirror_axes(grid, dir, stencil_order(method)), dirs)
     end
@@ -961,6 +970,7 @@ function _advect_v!(
 )
     NV = length(grid.vaxes)
     all(in(1:NV), dirs) || throw(ArgumentError("advectV! direction $dirs out of 1:$NV"))
+    _check_vdirs(grid, vdirs)
     boundary isa Periodic ||
         throw(ArgumentError("mirror boundaries apply to spatial axes only, as in bsl6d"))
     plan = _get_plan(sp.dist, grid)

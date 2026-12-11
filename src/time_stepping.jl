@@ -3,16 +3,13 @@
 #
 # Trial-push protocol of the steps that correct a prediction (a trial push with a predicted field, its defect
 # fed back, the state restored): every species provides
-#   _save(sp) / _restore!(sp, state)           copy of the state of a trial push and its restoration
-#   _stage_phase(sp, grid, dt, phase)          gyro-phase of the stage (½ dt) at which the moments of the stage are taken
-#   _end_phase(sp, grid, dt, phase)            gyro-phase at the end of the step
-# Only gyrating species advance the phase; the default returns it unchanged.
+#   save_state(sp) / restore_state!(sp, state)   copy of the state of a trial push and its restoration
+#   phase_advance(sp, grid, dt)                  gyro-phase advanced over a step dt (the stage is at ½ of it)
+# Only gyrating species advance the phase; the default is zero.
 
 # State saved and restored around the trial push (distribution models; other models define theirs).
-_save(sp::DistSpecies) = copy(sp.dist.data)
-_restore!(sp::DistSpecies, s) = (sp.dist.data .= s; sp)
+save_state(sp::DistSpecies) = copy(sp.dist.data)
+restore_state!(sp::DistSpecies, s) = (sp.dist.data .= s; sp)
 
-_stage_phase(sp, grid, dt, phase) = phase
-_end_phase(sp, grid, dt, phase) = phase
-_stage_phase(sp::KineticSpecies, grid, dt, phase) = phase + 0.5 * gyro_frequency(sp, grid) * dt
-_end_phase(sp::KineticSpecies, grid, dt, phase) = phase + gyro_frequency(sp, grid) * dt
+phase_advance(sp, grid, dt) = zero(dt)
+phase_advance(sp::KineticSpecies, grid, dt) = gyro_frequency(sp, grid) * dt

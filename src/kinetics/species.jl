@@ -1,14 +1,16 @@
 # A species is a mass m and charge q (ion units) plus a model: the model type carries the
 # equations of motion and owns the whole state (a distribution, or the moments a fluid evolves).
 # Methods dispatch on the model parameter, e.g. `push_free!(sp::Species{<:Any,<:Kinetic}, ...)`.
-# Fields of the model are reachable from the species (`sp.dist`, `sp.delta_n`, ...).
+# Fields of the model are reachable from the species (`sp.dist`, ...); the names `m`, `q`, `model` belong to
+# the species, reach a model field of that name by `sp.model.m`. `sp.data` is `sp.dist.data` for distribution models.
 #
-# What a model provides for the explicit-species time steps, and where it is defined (kinetic model):
+# What a model provides for the explicit-species time steps, and where it is defined (kinetic model). Pushes and
+# moments dispatch on the species (they use its m, q); the model decides only through its type parameter:
 #   push_free!, push_field!     field-free half step (FirstHalf/SecondHalf below) and field kick   kinetics/species_push.jl
 #   moments_at                  charge density and current                                         kinetics/moments.jl
 #   response_class              coupling to a field solve (Magnetised, Drift)                      maxwell/species_coupling.jl
-#   _save, _restore!,           trial-push protocol of the corrector steps                         time_stepping.jl
-#   _stage_phase, _end_phase
+#   save_state, restore_state!  trial-push protocol of the corrector steps                         time_stepping.jl
+#   phase_advance
 
 abstract type AbstractModel end
 # Models whose state is a distribution function on a phase-space grid.
@@ -29,10 +31,11 @@ end
     Species(m, q, dist)
     Species(model; q, m)
 
-A species: mass `m`, charge `q` and an equation-of-motion model that owns the state (`Kinetic`,
-`ColdFluid`, `LinearDK`). Methods dispatch on the model type, e.g. `Species{<:Any,<:Kinetic}`. The
-model's fields are reachable from the species (`sp.dist`, `sp.delta_n`). `Species(m, q, dist)`
-wraps a distribution in `Kinetic`.
+A species: mass `m`, charge `q` and an equation-of-motion model that owns the state (here `Kinetic`).
+Methods dispatch on the model type, e.g. `Species{<:Any,<:Kinetic}`. The model's fields are reachable
+from the species (`sp.dist`), except the names `m`, `q`, `model`. `Species(m, q, dist)` wraps a
+distribution in `Kinetic`; `Species(model; q, m)` takes both keywords (no defaults: a forgotten
+`q = -1` would make a unit ion silently).
 """
 Species
 
@@ -52,7 +55,7 @@ function Species(m::Real, q::Real, model::AbstractModel)
     return Species{T,typeof(model)}(T(m), T(q), model)
 end
 Species(m::Real, q::Real, dist::DistributionGrid) = Species(m, q, Kinetic(dist))
-Species(model::AbstractModel; q::Real = 1, m::Real = 1) = Species(m, q, model)
+Species(model::AbstractModel; q::Real, m::Real) = Species(m, q, model)
 
 const DistSpecies = Species{<:AbstractFloat,<:DistributionModel}
 const KineticSpecies = Species{<:AbstractFloat,<:Kinetic}
@@ -60,10 +63,11 @@ const KineticSpecies = Species{<:AbstractFloat,<:Kinetic}
 function Base.getproperty(sp::Species, sym::Symbol)
     hasfield(Species, sym) && return getfield(sp, sym)
     model = getfield(sp, :model)
-    sym === :data && return model.dist.data
+    sym === :data && model isa DistributionModel && return model.dist.data
     return getproperty(model, sym)
 end
-Base.propertynames(sp::Species) = (fieldnames(Species)..., propertynames(getfield(sp, :model))...)
+Base.propertynames(sp::Species{<:Any,M}) where {M} =
+    (fieldnames(Species)..., propertynames(getfield(sp, :model))..., (M <: DistributionModel ? (:data,) : ())...)
 
 @inline thermal_velocity(s::Species) = inv(sqrt(s.m))
 @inline electric_acceleration_scale(s::Species) = s.q / sqrt(s.m)
