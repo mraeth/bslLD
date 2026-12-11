@@ -227,8 +227,9 @@ bslLD/
 │   │   ├── solvers_vacuum.jl          # EMSolverVacuum, VacuumMaxwellParams
 │   │   ├── solvers_hybrid.jl          # EMSolverDKPol, EMSolverDKNoPol, EMSolverDKPolDensity
 │   │   ├── cold_plasma.jl             # ColdFluid model (Lorentz / drift closure) for linear EM benchmarks
-│   │   ├── charge_form.jl             # species models ↔ charge-form solve, step_charge_form!
+│   │   ├── charge_form.jl             # species models ↔ charge-form solve (stage response, quasineutrality, energy)
 │   │   └── dk_electrons.jl            # LinearDK model (linear drift-kinetic electrons)
+│   ├── time_stepping.jl               # library time steppers: step_cold!, step_charge_form!
 │   └── execution.jl                   # use_cpu!, use_cuda!, backend switching
 ├── examples/                          # Jupyter notebooks (landau_damping, ibw, em_cases, …)
 └── test/                              # Unit tests

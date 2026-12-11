@@ -1,4 +1,4 @@
-# Charge-form Darwin field solve (EMSolverDKPolDensity) over explicit species, and its X–C–X step.
+# Charge-form Darwin field solve (EMSolverDKPolDensity) over explicit species; its X–C–X step is `step_charge_form!` (time_stepping.jl).
 #
 # A species is a charge q and mass m plus an equation-of-motion model (species.jl): kinetic
 # (`Kinetic`), or a cold fluid with Lorentz or drift closure (`ColdFluid`, cold_plasma.jl). Every
@@ -364,53 +364,4 @@ function charge_form_energy(species, sol::FieldSolution, grid::Grid, solver::EMS
     end
     return (magnetic = magnetic, species = Ws, polarisation = polarisation,
             total = magnetic + sum(Ws) + polarisation)
-end
-
-# ── X–C–X step ───────────────────────────────────────────────────────────────
-
-"""
-    step_charge_form!(species, sol, grid, solver::EMSolverDKPolDensity, dt; phase = 0, damping_rate = 0)
-
-One X–C–X step in charge form for a tuple of species (`Species` with a `Kinetic` or `ColdFluid` model): X(dt/2),
-stage field from the moment-implicit solve, one corrector for the non-exact species (trial push
-with the predicted field, fixed defect), C with the stage field, X(dt/2), then Faraday.
-`phase` is the gyro-phase of the kinetic species at t^n; `damping_rate` κ gives θ = 1/2 + κ dt.
-"""
-function step_charge_form!(
-    species,
-    sol::FieldSolution,
-    grid::Grid,
-    solver::EMSolverDKPolDensity,
-    dt::Real;
-    phase::Real = 0,
-    damping_rate::Real = 0,
-)
-    θ = 1 / 2 + damping_rate * dt
-    foreach(sp -> push_free!(sp, grid, dt, FirstHalf(); phase, B = sol.B), species)
-    saved = map(_save, species)
-    P = _polarisation_coefficient(species, solver)
-    responses = [stage_response(sp, grid, dt, θ; phase, B = sol.B) for sp in species]
-    solve_fields_moment_implicit!(sol, responses, grid, solver, dt; P, theta = θ)
-
-    if !all(exact_response, species)
-        Ep = VectorField([copy(sol.Enew[d].data) for d = 1:3])
-        Bp = apply_faraday!(VectorField([copy(sol.B[d].data) for d = 1:3]), Ep, grid, dt)
-        for (i, sp) in enumerate(species)
-            exact_response(sp) && continue
-            Ja = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))[2]
-            push_field!(sp, Ep, grid, dt; phase)
-            Jb = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))[2]
-            push_free!(sp, grid, dt, SecondHalf(); phase, B = Bp)
-            ρ1, J1 = moments_at(sp, grid, _end_phase(sp, grid, dt, phase))
-            responses[i] = _with_defect(responses[i], is_drift(sp), Ja, Jb, ρ1, J1, Ep, grid, θ)
-            _restore!(sp, saved[i])
-        end
-        solve_fields_moment_implicit!(sol, responses, grid, solver, dt; P, theta = θ)
-    end
-
-    foreach(sp -> push_field!(sp, sol.Enew, grid, dt; phase), species)
-    apply_faraday!(sol.B, sol.Enew, grid, dt)
-    foreach(sp -> push_free!(sp, grid, dt, SecondHalf(); phase, B = sol.B), species)
-    sol.E .= sol.Enew
-    return nothing
 end

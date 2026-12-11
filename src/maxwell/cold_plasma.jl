@@ -11,8 +11,8 @@
 #   rho = n0 + δn, J = q δu⊥ (2-component, velocity-space indexed [1,2]), Pi_diff = 0.
 #
 # Integration: Strang split mirroring the kinetic step! in em_cases.ipynb
-#   V(dt/2) – X(dt/2) – moments – solve_fields! – X(dt/2) – V(dt/2)   (`step_cold!`)
-# and the X–C–X building blocks `push_free!` / `push_field!` of the charge form (charge_form.jl).
+#   V(dt/2) – X(dt/2) – moments – solve_fields! – X(dt/2) – V(dt/2)   (`step_cold!`, time_stepping.jl)
+# and the X–C–X building blocks `push_free!` / `push_field!` of the charge form (charge_form.jl); the steppers are in time_stepping.jl.
 
 abstract type FluidClosure end
 struct LorentzFluid <: FluidClosure end
@@ -82,43 +82,6 @@ function _advance_n_half!(fluid::FluidSpecies, grid::Grid, dt::Real)
     DT = eltype(fluid.delta_n.data)
     fluid.delta_n.data .-= DT(dt / 2) .* div_u.data
     return nothing
-end
-
-# One full Strang-split step for the Lorentz fluid + EM field solve.
-function step_cold!(
-    fluid::ColdIonFluid,
-    sol::FieldSolution,
-    grid::Grid,
-    solver::AbstractFieldSolver,
-    dt::Real,
-)
-    # V(dt/2) with E^n
-    _advance_u_half!(fluid, sol.E, grid, dt)
-    # X(dt/2)
-    _advance_n_half!(fluid, grid, dt)
-
-    # Midpoint moments -> field solve
-    moments_mid = compute_moments(fluid, grid)
-    solve_fields!(sol, moments_mid, grid, solver, dt)
-
-    # X(dt/2)
-    _advance_n_half!(fluid, grid, dt)
-    # V(dt/2) with E^{n+1}
-    _advance_u_half!(fluid, sol.Enew, grid, dt)
-
-    sol.E .= sol.Enew
-    return nothing
-end
-
-# Overload matching the notebook step!(f_i, sol, grid, simTime, solver) convention.
-function step_cold!(
-    fluid::ColdIonFluid,
-    sol::FieldSolution,
-    grid::Grid,
-    simTime::SimulationTime,
-    solver::AbstractFieldSolver,
-)
-    step_cold!(fluid, sol, grid, solver, simTime.dt)
 end
 
 # ── X–C–X building blocks (charge form) ──────────────────────────────────────
