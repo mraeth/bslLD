@@ -2,6 +2,13 @@
 # equations of motion and owns the whole state (a distribution, or the moments a fluid evolves).
 # Methods dispatch on the model parameter, e.g. `push_free!(sp::Species{<:Any,<:Kinetic}, ...)`.
 # Fields of the model are reachable from the species (`sp.dist`, `sp.delta_n`, ...).
+#
+# What a model provides for the explicit-species time steps, and where it is defined (kinetic model):
+#   push_free!, push_field!     field-free half step (FirstHalf/SecondHalf below) and field kick   kinetics/species_push.jl
+#   moments_at                  charge density and current                                         kinetics/moments.jl
+#   response_class              coupling to a field solve (Magnetised, Drift)                      maxwell/species_coupling.jl
+#   _save, _restore!,           trial-push protocol of the corrector steps                         time_stepping.jl
+#   _stage_phase, _end_phase
 
 abstract type AbstractModel end
 # Models whose state is a distribution function on a phase-space grid.
