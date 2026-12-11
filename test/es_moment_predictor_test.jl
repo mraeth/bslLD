@@ -36,7 +36,7 @@ end
             grid, sp, φ = ep_ions(; m, q)
             g = bslLD._es_geometry(grid)
             dt, phase = 0.5, 0.3
-            bslLD.push_free!(sp, grid, dt, 1; phase)
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
             E = bslLD.es_field(φ, grid, g)
             P = bslLD._moment_predictor(sp, grid, dt, phase, 3)
             Mk = bslLD._ep_kicked(P, E)
@@ -56,8 +56,8 @@ end
             grid, sp, φ = ep_ions(; Nx = 16, m, q)
             g = bslLD._es_geometry(grid)
             phase = 0.3
-            bslLD.push_free!(sp, grid, dt, 1; phase)
-            saved = bslLD._save(sp)
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
+            saved = bslLD.save_state(sp)
             E, E0 = bslLD.es_field(φ, grid, g), bslLD.es_field(zero(φ), grid, g)
             push(E_, φ_) = bslLD._es_trial_rho((sp,), (saved,), φ_, E_, grid, dt, phase) ./ q
             n0 = push(E0, zero(φ))
@@ -112,8 +112,8 @@ end
         res = map((3, 5)) do order
             grid, sp, φ = ep_wall_ions()
             g = bslLD._es_geometry(grid; x_boundary = :dirichlet)
-            bslLD.push_free!(sp, grid, dt, 1; phase)
-            saved = bslLD._save(sp)
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
+            saved = bslLD.save_state(sp)
             E, E0 = bslLD.es_field(φ, grid, g), bslLD.es_field(zero(φ), grid, g)
             push(E_, φ_) = bslLD._es_trial_rho((sp,), (saved,), φ_, E_, grid, dt, phase)
             n0 = push(E0, zero(φ))
@@ -144,7 +144,7 @@ end
             L = grid.max[2] - grid.min[2]
             δφ = [0.03 * sin(π * x[i] / L) * sin(4π * y[j] / L + 0.7) for i in eachindex(x), j in eachindex(y)]
             g = bslLD._es_geometry(grid; x_boundary = xb)
-            bslLD.push_free!(sp, grid, dt, 1; phase)
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
             P = bslLD._moment_predictor(sp, grid, dt, phase, 3)
             pr(a) = bslLD._predict_density(P, bslLD.es_field(φ .+ a .* δφ, grid, g), g)
             fd = (8 .* (pr(ε) .- pr(-ε)) .- (pr(2ε) .- pr(-2ε))) ./ (12ε)

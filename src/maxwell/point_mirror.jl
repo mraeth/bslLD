@@ -83,10 +83,10 @@ _pm_restrict(m::PointMirrorKinetic, a) = a[1:length(m.gh.xaxes[1]), ntuple(_ -> 
 _pm_field(m::PointMirrorKinetic, E::VectorField) =
     VectorField([ScalarField(_pm_restrict(m, E[d].data)) for d in 1:length(E.data)])
 
-function push_free!(sp::PointMirrorSpecies, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
+function push_free!(sp::PointMirrorSpecies, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing)
     m = _pm(sp)
     m.fourier || (push_free!(m.inner, m.gh, dt, half; phase); return sp)
-    _pm_fused_advect!(m, (_kinetic_time(m.inner, m.gh, dt, phase, half == 1 ? 0.25 : 0.75, 0.5),))
+    _pm_fused_advect!(m, (_kinetic_time(m.inner, m.gh, dt, phase, _free_phase(half), 0.5),))
     return sp
 end
 push_field!(sp::PointMirrorSpecies, E::VectorField, grid::Grid, dt::Real; phase = 0) =
@@ -102,12 +102,11 @@ end
 # species presents only point-symmetric charge, so the antisymmetric part of φ has no ion response (es_charge_form.jl).
 _es_symmetrize(sp::PointMirrorSpecies, φ) =
     (m = _pm(sp); (φ .+ φ[m.ixr, m.iy, ntuple(_ -> Colon(), ndims(φ) - 2)...]) ./ 2)
-_save(sp::PointMirrorSpecies) = _save(_pm(sp).inner)
-_restore!(sp::PointMirrorSpecies, s) = (_restore!(_pm(sp).inner, s); sp)
+save_state(sp::PointMirrorSpecies) = save_state(_pm(sp).inner)
+restore_state!(sp::PointMirrorSpecies, s) = (restore_state!(_pm(sp).inner, s); sp)
 _kinetic_time(sp::PointMirrorSpecies, grid::Grid, dt, phase, at, fraction) =
     _kinetic_time(_pm(sp).inner, _pm(sp).gh, dt, phase, at, fraction)
-_stage_phase(sp::PointMirrorSpecies, grid, dt, phase) = _stage_phase(_pm(sp).inner, _pm(sp).gh, dt, phase)
-_end_phase(sp::PointMirrorSpecies, grid, dt, phase) = _end_phase(_pm(sp).inner, _pm(sp).gh, dt, phase)
+phase_advance(sp::PointMirrorSpecies, grid, dt) = phase_advance(_pm(sp).inner, _pm(sp).gh, dt)
 
 # The moment predictor of the half box, seen from the doubled box.
 struct _PointMirrorPredictor{P,M,G}
@@ -276,7 +275,7 @@ _fused_advect_x!(sp::PointMirrorSpecies, grid::CartGrid, shifts; density_after::
 function _pm_periodic_predictor(m::PointMirrorKinetic, dt, phase, order::Integer)
     sp, gh = m.inner, m.gh
     eas, vth = electric_acceleration_scale(sp), thermal_velocity(sp)
-    p½ = _stage_phase(sp, gh, dt, phase)
+    p½ = _phase_half(sp, gh, dt, phase)
     p¾ = _kinetic_time(sp, gh, dt, phase, 0.75, 0.5).phase
     mons = _ep_monomials(order)
     Mh = _ep_moments_packed(sp, gh, p¾, mons)

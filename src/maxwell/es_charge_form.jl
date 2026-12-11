@@ -321,7 +321,7 @@ _species_density(sp, grid, phase) = _charge_density(sp, grid, phase) ./ sp.q
 # n̄ operators of all Fourier indices, (A, P) as host arrays (N1, N1, modes), P = w m_d ∇⊥·(n̄_d ∇⊥)/b0².
 # The x1 parts that do not depend on the index (D n̄ D, the E×B diagonal) are formed once per species.
 function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, phase; sel = nothing)
-    ns = [_to_host(_es_mean_x(_species_density(sp, grid, _stage_phase(sp, grid, dt, phase)), g)) for sp in species]
+    ns = [_to_host(_es_mean_x(_species_density(sp, grid, _phase_half(sp, grid, dt, phase)), g)) for sp in species]
     d = findfirst(is_drift, collect(species))
     md = _drift_species(species)
     cp = solver.w * md.m / grid.b0^2
@@ -642,7 +642,7 @@ _es_dealias(a, g::_ESGeometry, s) =
 # of the geometry). The drift species' response is filtered by G(k∥) along x3. `A(φ, lin)`: `lin` per species nothing or
 # a linear map δφ ↦ δn (the moment predictor's Jacobian) that replaces the model response of that species.
 function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, phase)
-    ns = [_species_density(sp, grid, _stage_phase(sp, grid, dt, phase)) for sp in species]
+    ns = [_species_density(sp, grid, _phase_half(sp, grid, dt, phase)) for sp in species]
     nd = ns[findfirst(is_drift, collect(species))]
     cp = solver.w * _drift_species(species).m / grid.b0^2
     G = map(species) do sp
@@ -753,9 +753,9 @@ function _es_trial_rho(species, saved, φ, E, grid, dt, phase; pred = nothing, g
             continue
         end
         _push_stage!(sp, E, ScalarField(φ), grid, dt; phase)
-        push_free!(sp, grid, dt, 2; phase)
-        ρ .+= _charge_density(sp, grid, _end_phase(sp, grid, dt, phase))
-        _restore!(sp, saved[i])
+        push_free!(sp, grid, dt, SecondHalf(); phase)
+        ρ .+= _charge_density(sp, grid, _phase_end(sp, grid, dt, phase))
+        restore_state!(sp, saved[i])
     end
     return ρ
 end
@@ -867,7 +867,7 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
     g = _es_geometry(grid, sol.phi.data, solver)
-    foreach(sp -> _free_applied_ahead!(sp, grid, solver, dt, phase) || push_free!(sp, grid, dt, 1; phase, B = sol.B), species)
+    foreach(sp -> _free_applied_ahead!(sp, grid, solver, dt, phase) || push_free!(sp, grid, dt, FirstHalf(); phase, B = sol.B), species)
     if solver.variable_coefficients && solver.krylov && solver.precondition_every > 1
         W = _es_reused_preconditioner(species, grid, solver, g, dt, phase, θ, size(sol.phi.data))
     else
@@ -875,7 +875,7 @@ function step_es_charge_form!(species, sol::FieldSolution, grid::Grid, solver::E
         W = _es_inverses(ops.A .+ ops.P ./ θ, g)
     end
     pred = map(sp -> _moment_predictor(sp, grid, dt, phase, solver), species)
-    saved = map((sp, p) -> p === nothing ? _save(sp) : nothing, species, pred)
+    saved = map((sp, p) -> p === nothing ? save_state(sp) : nothing, species, pred)
     φn = copy(sol.phi.data)
     φm = copy(φn)
     ρfix = _fixed_charge(solver, g)
@@ -927,11 +927,11 @@ _can_merge(sp) = false
 _can_merge(sp::KineticSpecies) = getfield(sp, :model).xwall === nothing
 _free_key(sp) = objectid(sp.dist.data)                  # the fcache key of a species (its f)
 
-# End of a step: X(dt/2) at ¾ of this step and X(dt/2) at ¼ of the next (assumed: same dt, phase + Ω dt, as `_end_phase`)
+# End of a step: X(dt/2) at ¾ of this step and X(dt/2) at ¼ of the next (assumed: same dt, phase + Ω dt, as `_phase_end`)
 # in one fused free streaming; returns the charge density after the first. Otherwise the plain X(dt/2), returning nothing.
 function _free_merge!(sp, grid, solver, dt, phase)
-    (solver.merge_free && _can_merge(sp)) || (push_free!(sp, grid, dt, 2; phase); return nothing)
-    next = _end_phase(sp, grid, dt, phase)
+    (solver.merge_free && _can_merge(sp)) || (push_free!(sp, grid, dt, SecondHalf(); phase); return nothing)
+    next = _phase_end(sp, grid, dt, phase)
     n = _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt, phase, 0.75, 0.5),
                                     _kinetic_time(sp, grid, dt, next, 0.25, 0.5)); density_after = 1)
     solver.fcache[_free_key(sp)] = (dt, next)

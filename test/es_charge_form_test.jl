@@ -42,7 +42,7 @@ end
         sp, grid, sol = es_setup(; ε = 0.0, Nv = 16)    # the ion model needs Δv ≲ 0.6 (3e-3; 12% at Nv = 8)
         dt = 0.05
         g = bslLD._es_geometry(grid)
-        saved = map(bslLD._save, sp)
+        saved = map(bslLD.save_state, sp)
         x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])
         φ = 1e-6 .* exp.(-((x .- 50) ./ 15) .^ 2) .* cos.(2π .* y' ./ 100)
         for (i, s) in enumerate(sp)
@@ -180,17 +180,17 @@ end
         TR = 2π / dv                                     # recurrence time at k_z = 1
         amp(sp) = (d = bslLD.moments_at(sp, grid, 0.0)[1]; maximum(abs, d .- sum(d) / length(d)))
         N0, A0 = sum(bslLD.moments_at(a, grid, 0.0)[1]), amp(a)
-        dt = 0.2                                          # push_free!(…, 2) streams over dt/2
+        dt = 0.2                                          # push_free!(…, bslLD.SecondHalf()) streams over dt/2
         steps(t) = round(Int, t / (dt / 2))
         for _ in 1:steps(3.0)
-            bslLD.push_free!(a, grid, dt, 2); bslLD.push_free!(b, grid, dt, 2)
+            bslLD.push_free!(a, grid, dt, bslLD.SecondHalf()); bslLD.push_free!(b, grid, dt, bslLD.SecondHalf())
         end
         # early (filament at |k_v| ≈ 0.4 k_v,max): the density as without the filter (f itself differs at 2e-6: the tail
         # of its broad v∥ spectrum on this coarse grid reaches the filter's roll-off)
         dn = maximum(abs, bslLD.moments_at(a, grid, 0.0)[1] .- bslLD.moments_at(b, grid, 0.0)[1]) / A0
         @test dn < 1e-5                                   # 7.6e-7
         for _ in steps(3.0)+1:steps(TR)
-            bslLD.push_free!(a, grid, dt, 2); bslLD.push_free!(b, grid, dt, 2)
+            bslLD.push_free!(a, grid, dt, bslLD.SecondHalf()); bslLD.push_free!(b, grid, dt, bslLD.SecondHalf())
         end
         @test amp(a) > 0.5A0                              # the unfiltered density recurs
         @test amp(b) < 1e-3A0                             # the filtered one does not
@@ -205,14 +205,14 @@ end
         mk(kf) = bslLD.Species(bslLD.FullDK(grid, n; T_e = 1.0, Nv = 15, kyfilter = kf); q = -1.0, m = 1.0)
         ν, kc, nn, dt = 1.0, 2.0, 2, 0.1
         a, b = mk(nothing), mk((ν, kc, nn))
-        bslLD.push_free!(a, grid, dt, 2); bslLD.push_free!(b, grid, dt, 2)
+        bslLD.push_free!(a, grid, dt, bslLD.SecondHalf()); bslLD.push_free!(b, grid, dt, bslLD.SecondHalf())
         da, db = bslLD.moments_at(a, grid, 0.0)[1], bslLD.moments_at(b, grid, 0.0)[1]
         mode(d, m) = sum(d[1, :, 1] .* cis.(-m .* y)) / length(y)
         @test mode(db, 0) ≈ mode(da, 0) rtol = 1e-13                                 # y average exact
         for m in (1, 3)
             @test abs(mode(db, m) / mode(da, m) - exp(-ν * dt * (m / kc)^(2nn))) < 1e-12
         end
-        bslLD.push_free!(b, grid, dt, 1)                                                # first half: no filter
+        bslLD.push_free!(b, grid, dt, bslLD.FirstHalf())                                                # first half: no filter
         @test bslLD.moments_at(b, grid, 0.0)[1] ≈ db rtol = 1e-13
         @test_throws ArgumentError bslLD.FullDK(grid, n; T_e = 1.0, kyfilter = (1.0, 0.0, 2))
     end

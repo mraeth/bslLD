@@ -58,7 +58,7 @@ end
 
 _dk_dv(md::LinearDK) = md.grid.delta[length(md.grid.xaxes)+1]
 
-function push_free!(sp::LinearDKSpecies, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
+function push_free!(sp::LinearDKSpecies, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing)
     B === nothing && throw(ArgumentError("LinearDK streaming needs B (the Jacobian part F0 δB∥ does not stream)"))
     md = getfield(sp, :model)
     pz = md.grid.Bdir
@@ -99,11 +99,6 @@ function species_energy(sp::LinearDKSpecies, grid::Grid, B)
     δf = md.dist.data .- (B[grid.Bdir].data ./ grid.b0) .* F0
     return prod(md.grid.delta) * md.T_e / 2 * sum(δf .^ 2 ./ F0)
 end
-
-_save(sp::LinearDKSpecies) = copy(sp.dist.data)
-_restore!(sp::LinearDKSpecies, s) = (sp.dist.data .= s; sp)
-_stage_phase(::LinearDKSpecies, grid, dt, phase) = phase
-_end_phase(::LinearDKSpecies, grid, dt, phase) = phase
 
 response_class(::LinearDK) = Drift()
 

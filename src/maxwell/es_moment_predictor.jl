@@ -225,7 +225,7 @@ to `order` (x2, x3 and, periodic, x1; with walls x1 is exact); see [`_predict_de
 """
 function _moment_predictor(sp::KineticSpecies, grid::Grid, dt, phase, order::Integer)
     eas, vth = electric_acceleration_scale(sp), thermal_velocity(sp)
-    p½ = _stage_phase(sp, grid, dt, phase)
+    p½ = _phase_half(sp, grid, dt, phase)
     p¾ = _kinetic_time(sp, grid, dt, phase, 0.75, 0.5).phase
     Rd = R(grid.Bdir, -eas * (p¾ - p½))
     xw = getfield(sp, :model).xwall

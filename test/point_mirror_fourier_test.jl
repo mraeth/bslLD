@@ -47,7 +47,7 @@ pmf_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
         @testset "free streaming = the doubled-box push" begin
             for (dt, phase) in ((0.3, 0.0), (0.7, 0.9))
                 spm, sh, sd = pmf_state(gh, gd, L, Ly, Lz)
-                for half in (1, 2)
+                for half in (bslLD.FirstHalf(), bslLD.SecondHalf())
                     bslLD.push_free!(spm, gd, dt, half; phase)
                     bslLD.push_free!(sd, gd, dt, half; phase)
                     @test pmf_rel(sh.dist.data, sd.dist.data[1:N1, :, :, :, :, :]) < 1e-13
@@ -73,8 +73,8 @@ pmf_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
                     gh7, gd7 = g7[1], g7[2]
                     n7 = length(gh7.xaxes[1])
                     spm, sh, sd = pmf_state(g7...)
-                    bslLD.push_free!(spm, gd7, 0.6, 1; phase = 0.4)
-                    bslLD.push_free!(sd, gd7, 0.6, 1; phase = 0.4)
+                    bslLD.push_free!(spm, gd7, 0.6, bslLD.FirstHalf(); phase = 0.4)
+                    bslLD.push_free!(sd, gd7, 0.6, bslLD.FirstHalf(); phase = 0.4)
                     @test pmf_rel(sh.dist.data, sd.dist.data[1:n7, :, :, :, :, :]) < 1e-13
                     t1 = bslLD._kinetic_time(sd, gd7, 0.4, 0.3, 0.75, 0.5)
                     t2 = bslLD._kinetic_time(sd, gd7, 0.4, 0.7, 0.25, 0.5)
@@ -93,7 +93,7 @@ pmf_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
             spm, sh, sd = pmf_state(gh, gd, L, Ly, Lz)
             dt, phase = 0.25, 0.3
             solver = bslLD.ESChargeForm(; variable_coefficients = true, ion_response = :moments, ion_moment_order = 5)
-            bslLD.push_free!(spm, gd, dt, 1; phase); bslLD.push_free!(sd, gd, dt, 1; phase)
+            bslLD.push_free!(spm, gd, dt, bslLD.FirstHalf(); phase); bslLD.push_free!(sd, gd, dt, bslLD.FirstHalf(); phase)
             Pm = bslLD._moment_predictor(spm, gd, dt, phase, solver)
             Pd = bslLD._moment_predictor(sd, gd, dt, phase, solver)
             @test Pm isa bslLD._MomentPredictor && Pm.xw === nothing

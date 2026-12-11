@@ -790,7 +790,7 @@ end
         _, el = setup(grid, bslLD.LinearDK(grid2(8); T_e = 0.2, Nv = 32))
         B = z3((8, 8))
         B[2].data .= 2e-3 .* [sin(x / 4 + z / 8) for (x, z) in Iterators.product(grid.xaxes...)]
-        bslLD.push_free!(el, grid, dt, 1; B)
+        bslLD.push_free!(el, grid, dt, bslLD.FirstHalf(); B)
         r = bslLD.stage_response(el, grid, dt, θ; B)
         @test r.exact
         E = z3((8, 8))
@@ -800,7 +800,7 @@ end
         Ja = bslLD.moments_at(el, grid, 0)[2]
         bslLD.push_field!(el, E, grid, dt)
         Jb = bslLD.moments_at(el, grid, 0)[2]
-        bslLD.push_free!(el, grid, dt, 2; B = bslLD.apply_faraday!(B, E, grid, dt))
+        bslLD.push_free!(el, grid, dt, bslLD.SecondHalf(); B = bslLD.apply_faraday!(B, E, grid, dt))
         ρ1 = bslLD.moments_at(el, grid, 0)[1]
         a, b, pz = bslLD._cf_frame(grid)
         sw, _ = bslLD._cf_kviews(ρ1, grid)
@@ -818,9 +818,9 @@ end
         B[2].data .= 1e-3 .* [cos(x / 4 + z / 8) for (x, z) in Iterators.product(grid.xaxes...)]
         el.dist.data .= B[2].data .* reshape(bslLD._dk_maxwellian(md)[1], 1, 1, :)
         F = copy(el.dist.data)
-        bslLD.push_free!(el, grid, 0.1, 1; B)
+        bslLD.push_free!(el, grid, 0.1, bslLD.FirstHalf(); B)
         @test maximum(abs.(el.dist.data .- F)) < 1e-17
-        @test_throws ArgumentError bslLD.push_free!(el, grid, 0.1, 1)
+        @test_throws ArgumentError bslLD.push_free!(el, grid, 0.1, bslLD.FirstHalf())
     end
 
     @testset "k∥ = 0: identical to the drift fluid" begin

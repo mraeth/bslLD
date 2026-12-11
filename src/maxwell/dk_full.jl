@@ -111,16 +111,16 @@ end
 
 const FullDKSpecies = Species{<:AbstractFloat,<:FullDK}
 
-function push_free!(sp::FullDKSpecies, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
+function push_free!(sp::FullDKSpecies, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing)
     md = getfield(sp, :model)
     pz = md.grid.Bdir
     if pz <= length(md.grid.xaxes)                 # no parallel axis: k∥ = 0, no streaming
         t = SimulationTime(dt, dt)
         t.fraction_dt = 0.5
         advectX!(sp, md.grid, t, pz; method = md.method, vdirs = (pz,))
-        half == 2 && md.vmask !== nothing && _vfilter!(md.dist.data, md.vmask)
+        half isa SecondHalf && md.vmask !== nothing && _vfilter!(md.dist.data, md.vmask)
     end
-    half == 2 && md.kyfilter !== nothing && _kyfilter!(md.dist.data, md.kyfilter, dt)
+    half isa SecondHalf && md.kyfilter !== nothing && _kyfilter!(md.dist.data, md.kyfilter, dt)
     return sp
 end
 
@@ -176,11 +176,6 @@ function moments_at(sp::FullDKSpecies, grid::Grid, phase::Real)
     z = zero(n)
     return (sp.q .* n, ntuple(d -> d == grid.Bdir ? J : z, 3))
 end
-
-_save(sp::FullDKSpecies) = copy(sp.dist.data)
-_restore!(sp::FullDKSpecies, s) = (sp.dist.data .= s; sp)
-_stage_phase(::FullDKSpecies, grid, dt, phase) = phase
-_end_phase(::FullDKSpecies, grid, dt, phase) = phase
 
 response_class(::FullDK) = Drift()
 

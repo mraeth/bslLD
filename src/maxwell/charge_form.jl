@@ -3,8 +3,8 @@
 # A species is a charge q and mass m plus an equation-of-motion model (species.jl): kinetic
 # (`Kinetic`), or a cold fluid with Lorentz or drift closure (`ColdFluid`, cold_plasma.jl). Every
 # model provides
-#   push_free!(sp, grid, dt, half; phase, B) field-free half step, half = 1 before / 2 after C;
-#                                            B = B^n (half 1) or B^{n+1} (half 2), used by DK models
+#   push_free!(sp, grid, dt, half; phase, B) field-free half step, half = FirstHalf() before / SecondHalf() after C;
+#                                            B = B^n (first half) or B^{n+1} (second half), used by DK models
 #   push_field!(sp, E, grid, dt; phase)      kick by the stage field over dt (C)
 #   moments_at(sp, grid, phase)              (charge density q n, field-indexed current J)
 #   stage_response(sp, grid, dt, θ; phase, B) per Fourier mode, the affine map of the stage field
@@ -44,8 +44,11 @@ end
 # With walls (`Kinetic.xwall`): x1 by Lagrange with `Mirror()`, sub-stepped at the same phase (the straight-line shift
 # of the half step in pieces of at most one cell, the reach of the mirror halo), then the other x axes as before. With
 # `Kinetic.point` the wall image is the point mirror (halo and wall nodes from the line at −x2).
-function push_free!(sp::KineticSpecies, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
-    at = half == 1 ? 0.25 : 0.75
+_free_phase(::FirstHalf) = 0.25
+_free_phase(::SecondHalf) = 0.75
+
+function push_free!(sp::KineticSpecies, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing)
+    at = _free_phase(half)
     t = _kinetic_time(sp, grid, dt, phase, at, 0.5)
     xw = getfield(sp, :model).xwall
     if xw === nothing
@@ -74,15 +77,6 @@ function moments_at(sp::KineticSpecies, grid::Grid, phase::Real)
     return (sp.q .* compute_density(sp.dist, grid).data,
             ntuple(d -> d <= length(J) ? s .* J[d].data : z, 3))
 end
-
-_save(sp::KineticSpecies) = copy(sp.dist.data)
-_restore!(sp::KineticSpecies, s) = (sp.dist.data .= s; sp)
-
-# Phase of the stage (½) and of the end of the step (1) for the moments.
-_stage_phase(sp::KineticSpecies, grid, dt, phase) = phase + 0.5 * gyro_frequency(sp, grid) * dt
-_end_phase(sp::KineticSpecies, grid, dt, phase) = phase + gyro_frequency(sp, grid) * dt
-_stage_phase(::FluidSpecies, grid, dt, phase) = phase
-_end_phase(::FluidSpecies, grid, dt, phase) = phase
 
 # ── Stage responses ───────────────────────────────────────────────────────────
 # Frame (a, b, ∥), right-handed with ∥ = Bdir. An affine response is (c0, ca, cb, c∥): arrays of
@@ -134,7 +128,7 @@ function stage_response(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt, θ; p
 end
 
 function stage_response(sp::KineticSpecies, grid::Grid, dt, θ; phase = 0, B = nothing)
-    ρ, J = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))
+    ρ, J = moments_at(sp, grid, _phase_half(sp, grid, dt, phase))
     n0 = sum(ρ) / length(ρ) / sp.q
     a, b, pz = _cf_frame(grid)
     nv = length(grid.vaxes)
@@ -384,8 +378,8 @@ function step_charge_form!(
     damping_rate::Real = 0,
 )
     θ = 1 / 2 + damping_rate * dt
-    foreach(sp -> push_free!(sp, grid, dt, 1; phase, B = sol.B), species)
-    saved = map(_save, species)
+    foreach(sp -> push_free!(sp, grid, dt, FirstHalf(); phase, B = sol.B), species)
+    saved = map(save_state, species)
     responses = [stage_response(sp, grid, dt, θ; phase, B = sol.B) for sp in species]
     solve_fields_moment_implicit!(sol, responses, grid, solver, dt; theta = θ)
 
@@ -394,20 +388,20 @@ function step_charge_form!(
         Bp = apply_faraday!(VectorField([copy(sol.B[d].data) for d = 1:3]), Ep, grid, dt)
         for (i, sp) in enumerate(species)
             responses[i].exact && continue
-            Ja = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))[2]
+            Ja = moments_at(sp, grid, _phase_half(sp, grid, dt, phase))[2]
             push_field!(sp, Ep, grid, dt; phase)
-            Jb = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))[2]
-            push_free!(sp, grid, dt, 2; phase, B = Bp)
-            ρ1, J1 = moments_at(sp, grid, _end_phase(sp, grid, dt, phase))
+            Jb = moments_at(sp, grid, _phase_half(sp, grid, dt, phase))[2]
+            push_free!(sp, grid, dt, SecondHalf(); phase, B = Bp)
+            ρ1, J1 = moments_at(sp, grid, _phase_end(sp, grid, dt, phase))
             responses[i] = _with_defect(responses[i], Ja, Jb, ρ1, J1, Ep, grid, θ)
-            _restore!(sp, saved[i])
+            restore_state!(sp, saved[i])
         end
         solve_fields_moment_implicit!(sol, responses, grid, solver, dt; theta = θ)
     end
 
     foreach(sp -> push_field!(sp, sol.Enew, grid, dt; phase), species)
     apply_faraday!(sol.B, sol.Enew, grid, dt)
-    foreach(sp -> push_free!(sp, grid, dt, 2; phase, B = sol.B), species)
+    foreach(sp -> push_free!(sp, grid, dt, SecondHalf(); phase, B = sol.B), species)
     sol.E .= sol.Enew
     return nothing
 end

@@ -33,7 +33,7 @@ end
 
 const FluidSpecies{C} = Species{<:AbstractFloat,<:ColdFluid{C}}
 const ColdIonFluid = FluidSpecies{LorentzFluid}
-ColdIonFluid(grid::Grid) = Species(ColdFluid(grid, LorentzFluid()))
+ColdIonFluid(grid::Grid) = Species(ColdFluid(grid, LorentzFluid()); q = 1, m = 1)
 
 # Build the Moments struct expected by the rate-form hybrid EM solvers (rho = 1 + δn, n0 = 1).
 function compute_moments(fluid::ColdIonFluid, grid::Grid)
@@ -120,12 +120,12 @@ function step_cold!(
 end
 
 # ── X–C–X building blocks (charge form) ──────────────────────────────────────
-# Field-free half step (`half` = 1 before the kick, 2 after) and the kick by the stage field.
+# Field-free half step (`FirstHalf()` before the kick, `SecondHalf()` after) and the kick by the stage field.
 # The cold fluids ignore `phase` (gyration is explicit).
 
-function push_free!(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
+function push_free!(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing)
     θ = fluid.q / fluid.m * grid.b0 * dt / 2
-    if half == 1
+    if half isa FirstHalf
         _advance_n_half!(fluid, grid, dt)
         _rotate_u!(fluid, grid, θ)
     else
@@ -136,7 +136,7 @@ function push_free!(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt::Real, hal
 end
 
 # Parallel flux only: δu⊥ is not state and stays zero.
-push_free!(fluid::FluidSpecies{DriftFluid}, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing) =
+push_free!(fluid::FluidSpecies{DriftFluid}, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing) =
     (_advance_n_half!(fluid, grid, dt); fluid)
 
 function push_field!(fluid::FluidSpecies{LorentzFluid}, E::VectorField, grid::Grid, dt::Real; phase = 0)
@@ -157,8 +157,8 @@ end
 moments_at(fluid::FluidSpecies, grid::Grid, phase::Real) =
     (fluid.q .* fluid.delta_n.data, ntuple(d -> fluid.q .* fluid.u[d].data, 3))
 
-_save(fluid::FluidSpecies) = (copy(fluid.delta_n.data), ntuple(d -> copy(fluid.u[d].data), 3))
-function _restore!(fluid::FluidSpecies, s)
+save_state(fluid::FluidSpecies) = (copy(fluid.delta_n.data), ntuple(d -> copy(fluid.u[d].data), 3))
+function restore_state!(fluid::FluidSpecies, s)
     fluid.delta_n.data .= s[1]
     foreach(d -> fluid.u[d].data .= s[2][d], 1:3)
     return fluid

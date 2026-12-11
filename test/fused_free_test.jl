@@ -53,10 +53,10 @@ relmax(a, b) = maximum(abs, a .- b) / maximum(abs, b)
     @testset "FREE_STREAMING = :fused in push_free! = the sweeps" begin
         a, grid = fused_setup()
         b, _ = fused_setup()
-        bslLD.push_free!(a, grid, dt, 1; phase = ph)
+        bslLD.push_free!(a, grid, dt, bslLD.FirstHalf(); phase = ph)
         try
             bslLD.FREE_STREAMING[] = :fused
-            bslLD.push_free!(b, grid, dt, 1; phase = ph)
+            bslLD.push_free!(b, grid, dt, bslLD.FirstHalf(); phase = ph)
         finally
             bslLD.FREE_STREAMING[] = :sweep
         end
