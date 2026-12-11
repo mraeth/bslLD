@@ -41,7 +41,7 @@ function compute_current(
     return VectorField([collect(J) for J in _current_arrays(f, grid)])
 end
 
-function compute_current(sp::Species, grid::CartGrid, phase::Real)
+function compute_current(sp::DistSpecies, grid::CartGrid, phase::Real)
     f = sp.dist
     J = compute_current(f, grid)
     NV = length(J)
@@ -78,7 +78,7 @@ function compute_momentum_tensor(
     return MatrixField(_momentum_tensor_arrays(f, grid))
 end
 
-function compute_momentum_tensor(sp::Species, grid::CartGrid, phase::Real)
+function compute_momentum_tensor(sp::DistSpecies, grid::CartGrid, phase::Real)
     f = sp.dist
     Pi = compute_momentum_tensor(f, grid)
     NV = size(Pi, 1)
@@ -100,6 +100,19 @@ function compute_density(f::DistributionGrid, grid::PolarGrid)
 end
 
 # Species forwarding — pass through to underlying distribution
-compute_density(sp::Species, grid) = compute_density(sp.dist, grid)
-compute_current(sp::Species, grid) = compute_current(sp.dist, grid)
-compute_momentum_tensor(sp::Species, grid) = compute_momentum_tensor(sp.dist, grid)
+compute_density(sp::DistSpecies, grid) = compute_density(sp.dist, grid)
+compute_current(sp::DistSpecies, grid) = compute_current(sp.dist, grid)
+compute_momentum_tensor(sp::DistSpecies, grid) = compute_momentum_tensor(sp.dist, grid)
+
+# Charge density q n and field-indexed current J (3 components, zero where there is no velocity axis) of a
+# kinetic species at gyro-phase `phase`: the physical current is q/√m times `compute_current` (velocities
+# in units of 1/√m). All arrays are returned on the host (`compute_current` collects the current).
+function moments_at(sp::KineticSpecies, grid::CartGrid, phase::Real)
+    J = compute_current(sp, grid, phase)
+    s = sp.q * thermal_velocity(sp)
+    z = zero(J[1].data)
+    return (
+        sp.q .* collect(compute_density(sp.dist, grid).data),
+        ntuple(d -> d <= length(J) ? s .* J[d].data : z, 3),
+    )
+end

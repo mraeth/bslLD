@@ -1,23 +1,86 @@
-struct Species{PDT<:AbstractFloat,DG<:DistributionGrid}
+# A species is a mass m and charge q (ion units) plus a model: the model type carries the
+# equations of motion and owns the whole state (a distribution, or the moments a fluid evolves).
+# Methods dispatch on the model parameter, e.g. `push_free!(sp::Species{<:Any,<:Kinetic}, ...)`.
+# Fields of the model are reachable from the species (`sp.dist`, ...); the names `m`, `q`, `model` belong to
+# the species, reach a model field of that name by `sp.model.m`. `sp.data` is `sp.dist.data` for distribution models.
+#
+# What a model provides for the explicit-species time steps, and where it is defined (kinetic model). Pushes and
+# moments dispatch on the species (they use its m, q); the model decides only through its type parameter:
+#   push_free!, push_field!     field-free half step (FirstHalf/SecondHalf below) and field kick   kinetics/species_push.jl
+#   moments_at                  charge density and current                                         kinetics/moments.jl
+#   response_class              coupling to a field solve (Magnetised, Drift)                      maxwell/species_coupling.jl
+#   save_state, restore_state!  trial-push protocol of the corrector steps                         time_stepping.jl
+#   phase_advance
+
+abstract type AbstractModel end
+# Models whose state is a distribution function on a phase-space grid.
+abstract type DistributionModel <: AbstractModel end
+
+struct Species{PDT<:AbstractFloat,M<:AbstractModel}
     m::PDT
     q::PDT
+    model::M
+    function Species{PDT,M}(m, q, model) where {PDT<:AbstractFloat,M<:AbstractModel}
+        m > 0 || throw(ArgumentError("species mass m must be positive"))
+        return new{PDT,M}(m, q, model)
+    end
+end
+
+"""
+    Species(m, q, model)
+    Species(m, q, dist)
+    Species(model; q, m)
+
+A species: mass `m`, charge `q` and an equation-of-motion model that owns the state (here `Kinetic`).
+Methods dispatch on the model type, e.g. `Species{<:Any,<:Kinetic}`. The model's fields are reachable
+from the species (`sp.dist`), except the names `m`, `q`, `model`. `Species(m, q, dist)` wraps a
+distribution in `Kinetic`; `Species(model; q, m)` takes both keywords (no defaults: a forgotten
+`q = -1` would make a unit ion silently).
+"""
+Species
+
+# Full-orbit kinetic model (gyration in the rotating frame of the advectors).
+"""
+    Kinetic(dist)
+
+Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with the gyration in
+the rotating frame of the advectors.
+"""
+struct Kinetic{DG<:DistributionGrid} <: DistributionModel
     dist::DG
 end
 
-function Species(m::Real, q::Real, dist::DistributionGrid)
-    m > 0 || throw(ArgumentError("distribution mass m must be positive"))
+function Species(m::Real, q::Real, model::AbstractModel)
     T = promote_type(typeof(float(m)), typeof(float(q)))
-    return Species{T,typeof(dist)}(T(m), T(q), dist)
+    return Species{T,typeof(model)}(T(m), T(q), model)
 end
+Species(m::Real, q::Real, dist::DistributionGrid) = Species(m, q, Kinetic(dist))
+Species(model::AbstractModel; q::Real, m::Real) = Species(m, q, model)
+
+const DistSpecies = Species{<:AbstractFloat,<:DistributionModel}
+const KineticSpecies = Species{<:AbstractFloat,<:Kinetic}
 
 function Base.getproperty(sp::Species, sym::Symbol)
-    sym === :data && return getfield(sp, :dist).data
-    return getfield(sp, sym)
+    hasfield(Species, sym) && return getfield(sp, sym)
+    model = getfield(sp, :model)
+    sym === :data && model isa DistributionModel && return model.dist.data
+    return getproperty(model, sym)
 end
+Base.propertynames(sp::Species{<:Any,M}) where {M} = (
+    fieldnames(Species)...,
+    propertynames(getfield(sp, :model))...,
+    (M <: DistributionModel ? (:data,) : ())...,
+)
 
 @inline thermal_velocity(s::Species) = inv(sqrt(s.m))
 @inline electric_acceleration_scale(s::Species) = s.q / sqrt(s.m)
 gyro_frequency(s::Species, grid::Grid) = abs(s.q) / s.m * grid.b0
 
+# The two field-free half steps of an X–C–X step: before and after the kick by the stage field.
+abstract type StepHalf end
+struct FirstHalf <: StepHalf end
+struct SecondHalf <: StepHalf end
+
 import PlasmaCore: backend_copy
-backend_copy(sp::Species) = Species(sp.m, sp.q, backend_copy(sp.dist))
+backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist))
+backend_copy(sp::Species) = Species(sp.m, sp.q, backend_copy(getfield(sp, :model)))
