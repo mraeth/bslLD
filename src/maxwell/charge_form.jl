@@ -3,14 +3,16 @@
 # A species is a charge q and mass m plus an equation-of-motion model (species.jl): kinetic
 # (`Kinetic`), or a cold fluid with Lorentz or drift closure (`ColdFluid`, cold_plasma.jl). Every
 # model provides
-#   push_free!(sp, grid, dt, half; phase, B) field-free half step, half = 1 before / 2 after C;
-#                                            B = B^n (half 1) or B^{n+1} (half 2), used by DK models
+#   push_free!(sp, grid, dt, half; phase, B) field-free half step, half = FirstHalf() before /
+#                                            SecondHalf() after C; B = B^n (first) or B^{n+1}
+#                                            (second), used by DK models
 #   push_field!(sp, E, grid, dt; phase)      kick by the stage field over dt (C)
 #   moments_at(sp, grid, phase)              (charge density q n, field-indexed current J)
 #   stage_response(sp, grid, dt, θ; phase, B) per Fourier mode, the affine map of the stage field
 #                                            E^m to J^θ, ρ^{n+1} and J⊥^{n+1} (see below)
-# The field solve sums the species responses. Exact responses (drift fluid) need no corrector;
-# the others (Lorentz fluid, kinetic) get one kinetic corrector with a fixed defect.
+# The field solve sums the species responses. Exact responses (`exact_response(sp)`: drift fluid,
+# Fourier-streamed LinearDK) need no corrector; the others (Lorentz fluid, kinetic) get one
+# kinetic corrector with a fixed defect.
 #
 # The response class of a model selects its coupling to the field solve:
 #   Magnetised   ⊥ current responds through (q²n/m) E (kinetic, Lorentz fluid)
@@ -25,6 +27,25 @@ response_class(::ColdFluid{LorentzFluid}) = Magnetised()
 response_class(::ColdFluid{DriftFluid}) = Drift()
 response_class(sp::Species) = response_class(getfield(sp, :model))
 is_drift(sp) = response_class(sp) isa Drift
+
+# Whether the stage response reproduces the push exactly (no corrector needed).
+exact_response(::Kinetic) = false
+exact_response(::ColdFluid{LorentzFluid}) = false
+exact_response(::ColdFluid{DriftFluid}) = true
+exact_response(sp::Species) = exact_response(getfield(sp, :model))
+
+# The single drift species of a tuple of species, or `nothing`.
+function drift_species(species)
+    drifts = filter(is_drift, collect(species))
+    length(drifts) <= 1 || throw(ArgumentError("the polarisation density needs a single drift species"))
+    return isempty(drifts) ? nothing : only(drifts)
+end
+
+# P = w m_d / q_d of the drift species d; 0 without one.
+function _polarisation_coefficient(species, solver::EMSolverDKPolDensity)
+    d = drift_species(species)
+    return d === nothing ? 0.0 : solver.w * d.m / d.q
+end
 
 drift_density_hat(sp::FluidSpecies{DriftFluid}, sw) = _fft_c(sp.delta_n.data, sw)
 set_drift_density!(sp::FluidSpecies{DriftFluid}, N, sw) = (ifft_spatial!(sp.delta_n.data, N, sw); sp)
@@ -41,8 +62,11 @@ function _kinetic_time(sp::KineticSpecies, grid::Grid, dt, phase, at, fraction)
     return t
 end
 
-push_free!(sp::KineticSpecies, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing) =
-    (advectX!(sp, grid, _kinetic_time(sp, grid, dt, phase, half == 1 ? 0.25 : 0.75, 0.5)); sp)
+_free_phase(::FirstHalf) = 0.25
+_free_phase(::SecondHalf) = 0.75
+
+push_free!(sp::KineticSpecies, grid::Grid, dt::Real, half::StepHalf; phase = 0, B = nothing) =
+    (advectX!(sp, grid, _kinetic_time(sp, grid, dt, phase, _free_phase(half), 0.5)); sp)
 
 push_field!(sp::KineticSpecies, E::VectorField, grid::Grid, dt::Real; phase = 0) =
     (advectV!(sp, grid, _kinetic_time(sp, grid, dt, phase, 0.5, 1.0), E); sp)
@@ -55,21 +79,22 @@ function moments_at(sp::KineticSpecies, grid::Grid, phase::Real)
             ntuple(d -> d <= length(J) ? s .* J[d].data : z, 3))
 end
 
-_save(sp::KineticSpecies) = copy(sp.dist.data)
-_restore!(sp::KineticSpecies, s) = (sp.dist.data .= s; sp)
+# State saved and restored around the trial push (distribution models; the fluids define theirs).
+_save(sp::DistSpecies) = copy(sp.dist.data)
+_restore!(sp::DistSpecies, s) = (sp.dist.data .= s; sp)
 
-# Phase of the stage (½) and of the end of the step (1) for the moments.
+# Phase of the stage (½) and of the end of the step (1) for the moments: only the gyrating kinetic
+# species advance it, the others (fluids, DK) ignore the gyro-phase.
+_stage_phase(sp, grid, dt, phase) = phase
+_end_phase(sp, grid, dt, phase) = phase
 _stage_phase(sp::KineticSpecies, grid, dt, phase) = phase + 0.5 * gyro_frequency(sp, grid) * dt
 _end_phase(sp::KineticSpecies, grid, dt, phase) = phase + gyro_frequency(sp, grid) * dt
-_stage_phase(::FluidSpecies, grid, dt, phase) = phase
-_end_phase(::FluidSpecies, grid, dt, phase) = phase
 
 # ── Stage responses ───────────────────────────────────────────────────────────
 # Frame (a, b, ∥), right-handed with ∥ = Bdir. An affine response is (c0, ca, cb, c∥): arrays of
 # Fourier coefficients with value c0 + ca e_a + cb e_b + c∥ e_∥ for the stage field e. A response
-# holds J (stage current, 3 components), rho (charge density at t^{n+1}), Jp (⊥ current at t^{n+1},
-# a and b; zero for the drift species, whose ⊥ current is the E×B current) and `drift` = (q, m) of
-# a drift species or `nothing`.
+# holds J (stage current, 3 components), rho (charge density at t^{n+1}) and Jp (⊥ current at t^{n+1},
+# a and b; zero for the drift species, whose ⊥ current is the E×B current).
 
 function _cf_frame(grid::Grid)
     pz = grid.Bdir
@@ -104,7 +129,7 @@ function _magnetised_response(ρ, J, α, grid, dt, θ)
     rho = (@.(ρh - dt / 2 * im * (ka * Jh[1] + kb * Jh[2] + kz * Jh[3])),
            @.(-dt^2 / 2 * im * ka * α[1] + 0 * Z), @.(-dt^2 / 2 * im * kb * α[2] + 0 * Z),
            @.(-dt^2 / 2 * im * kz * α[3] + 0 * Z))
-    return (J = Jθ, rho = rho, Jp = (Jend[1], Jend[2]), drift = nothing, exact = false)
+    return (J = Jθ, rho = rho, Jp = (Jend[1], Jend[2]))
 end
 
 function stage_response(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt, θ; phase = 0, B = nothing)
@@ -122,6 +147,16 @@ function stage_response(sp::KineticSpecies, grid::Grid, dt, θ; phase = 0, B = n
     return _magnetised_response(ρ, J, α, grid, dt, θ)
 end
 
+# Drift species, shared by the drift fluid and `LinearDK`: stage current
+# J^θ = q (E × b̂)/b0 + q (U + θ dt (q/m) E∥) b̂ (U = parallel flow), as affine coefficients, and the
+# E×B compression of the density, −q dt b̂·∇×E / b0, as the (a, b) coefficients of ρ^{n+1}.
+function _drift_current(q, m, b0, θ, dt, U, Z)
+    c(x) = fill!(similar(Z), x)
+    return ((Z, Z, c(q / b0), Z), (Z, c(-q / b0), Z, Z), (q .* U, Z, Z, c(θ * dt * q^2 / m)))
+end
+_drift_exb_density(q, b0, dt, ka, kb, Z) =
+    (@.(q * dt / b0 * im * kb + 0 * Z), @.(-q * dt / b0 * im * ka + 0 * Z))
+
 # Drift fluid (exact): J^θ = q (E × b̂)/b0 + q (u∥ + θ dt (q/m) E∥) b̂,
 # ρ^{n+1} = q [δN^a − dt b̂·∇×E / b0 − (dt/2) ∂∥(u∥ + dt (q/m) E∥)].
 function stage_response(fluid::FluidSpecies{DriftFluid}, grid::Grid, dt, θ; phase = 0, B = nothing)
@@ -131,28 +166,27 @@ function stage_response(fluid::FluidSpecies{DriftFluid}, grid::Grid, dt, θ; pha
     F(x) = _fft_c(x, sw)
     N, U = F(fluid.delta_n.data), F(fluid.u[pz].data)
     Z = zero(N)
-    c(x) = fill!(similar(Z), x)
-    J = ((Z, Z, c(q / b0), Z), (Z, c(-q / b0), Z, Z), (q .* U, Z, Z, c(θ * dt * q^2 / m)))
-    rho = (@.(q * (N - dt / 2 * im * kz * U)), @.(q * dt / b0 * im * kb + 0 * Z),
-           @.(-q * dt / b0 * im * ka + 0 * Z), @.(-dt^2 / 2 * q^2 / m * im * kz + 0 * Z))
-    return (J = J, rho = rho, Jp = (_affine(Z), _affine(Z)), drift = (q, m), exact = true)
+    J = _drift_current(q, m, b0, θ, dt, U, Z)
+    rho = (@.(q * (N - dt / 2 * im * kz * U)), _drift_exb_density(q, b0, dt, ka, kb, Z)...,
+           @.(-dt^2 / 2 * q^2 / m * im * kz + 0 * Z))
+    return (J = J, rho = rho, Jp = (_affine(Z), _affine(Z)))
 end
 
 # Defect of a non-exact response: the actual moments after a trial push with the field Ep
 # (Ja, Jb: stage current before and after the kick; ρ1, J1 at the end of the step) minus the
 # model at Ep. Added to the constant parts. A drift species' moments carry only J∥: its E×B
 # current is exact in the model, so only J∥ and ρ are corrected.
-function _with_defect(r, Ja, Jb, ρ1, J1, Ep, grid, θ)
+function _with_defect(r, drift::Bool, Ja, Jb, ρ1, J1, Ep, grid, θ)
     a, b, pz = _cf_frame(grid)
     sw, _, _, _ = _cf_kviews(ρ1, grid)
     F(x) = _fft_c(x, sw)
     E = (F(Ep[a].data), F(Ep[b].data), F(Ep[pz].data))
     fix(A, actual) = (A[1] .+ (F(actual) .- _affine_at(A, E...)), A[2], A[3], A[4])
     idx = (a, b, pz)
-    fixed = r.drift === nothing ? (1, 2, 3) : (3,)
+    fixed = drift ? (3,) : (1, 2, 3)
     J = ntuple(i -> i in fixed ? fix(r.J[i], Ja[idx[i]] .+ θ .* (Jb[idx[i]] .- Ja[idx[i]])) : r.J[i], 3)
-    Jp = r.drift === nothing ? ntuple(i -> fix(r.Jp[i], J1[idx[i]]), 2) : r.Jp
-    return (J = J, rho = fix(r.rho, ρ1), Jp = Jp, drift = r.drift, exact = r.exact)
+    Jp = drift ? r.Jp : ntuple(i -> fix(r.Jp[i], J1[idx[i]]), 2)
+    return (J = J, rho = fix(r.rho, ρ1), Jp = Jp)
 end
 
 # ── Field solve ──────────────────────────────────────────────────────────────
@@ -195,25 +229,16 @@ function _cf_solve(ka, kb, kz, p, Ba, Bb, Bz, A...)
     return (_det3(.-r, m2, m3) / d, _det3(m1, .-r, m3) / d, _det3(m1, m2, .-r) / d)
 end
 
-# P = w m_d / q_d of the (single) drift species; 0 without one.
-function _polarisation_coefficient(responses, solver::EMSolverDKPolDensity)
-    drifts = [r.drift for r in responses if r.drift !== nothing]
-    isempty(drifts) && return 0.0
-    length(drifts) == 1 || throw(ArgumentError("the polarisation density needs a single drift species"))
-    q, m = drifts[1]
-    m ≈ solver.mu || throw(ArgumentError("drift-species mass $m differs from solver.mu = $(solver.mu)"))
-    return solver.w * m / q
-end
-
 """
     solve_fields_moment_implicit!(sol, responses, grid, solver::EMSolverDKPolDensity, dt;
-                                  theta = 0.5, B_n = sol.B)
+                                  P = 0, theta = 0.5, B_n = sol.B)
 
 Stage field E^m of an X–C–X step in charge form, any grid geometry, from the species
 `responses` (`stage_response`, summed). Per Fourier mode it solves transverse Ampère at the
 stage t^n + θ dt, (2/β_i) ∇×B^θ = J^θ transverse with B^θ = B^n − θ dt ∇×E^m, and
 quasineutrality at t^{n+1} with the polarisation density of the drift species d,
-Σ q n = (w m_d / q_d) [(2/β_i) ΔB_∥ + b̂·∇×J⊥] (J⊥ of the other species), B^{n+1} = B^n − dt ∇×E^m.
+Σ q n = P [(2/β_i) ΔB_∥ + b̂·∇×J⊥] (J⊥ of the other species), B^{n+1} = B^n − dt ∇×E^m,
+with P = w m_d / q_d of the drift species (the default 0 means none).
 The k = 0 mode imposes J^θ = 0. θ = 1/2 + κ dt keeps second order and damps the undamped
 parallel-Ampère defect mode of θ = 1/2. Writes E^m to `sol.Enew`; `sol.B` is not modified.
 """
@@ -223,6 +248,7 @@ function solve_fields_moment_implicit!(
     grid::Grid,
     solver::EMSolverDKPolDensity,
     dt::Real;
+    P::Real = 0,
     theta::Real = 0.5,
     B_n::VectorField = sol.B,
 )
@@ -234,7 +260,7 @@ function solve_fields_moment_implicit!(
     Bh = (_fft_c(B_n[a].data, sw), _fft_c(B_n[b].data, sw), _fft_c(B_n[pz].data, sw))
     total = reduce((x, y) -> map(_affine_add, x, y),
                    [(r.J..., r.rho, r.Jp...) for r in responses])
-    p = (DT(2 / solver.beta_i), DT(_polarisation_coefficient(responses, solver)), DT(dt), DT(theta))
+    p = (DT(2 / solver.beta_i), DT(P), DT(dt), DT(theta))
     Eh = _cf_solve.(ka, kb, kz, Ref(p), Bh..., Iterators.flatten(total)...)
     for (d, j) in ((a, 1), (b, 2), (pz, 3))
         ifft_spatial!(sol.Enew[d].data, getindex.(Eh, j), sw)
@@ -252,17 +278,13 @@ function _qn_parts(species, B, grid, solver, phase)
     F(x) = _fft_c(x, sw)
     c = 2 / solver.beta_i
     ρ, Ja, Jb = zero(F(B[1].data)), zero(F(B[1].data)), zero(F(B[1].data))
-    drift = nothing
+    drift = drift_species(species)
     for sp in species
-        if is_drift(sp)
-            drift === nothing || throw(ArgumentError("the polarisation density needs a single drift species"))
-            drift = sp
-            continue
-        end
+        sp === drift && continue
         ρs, Js = moments_at(sp, grid, phase)
         ρ .+= F(ρs); Ja .+= F(Js[a]); Jb .+= F(Js[b])
     end
-    P = drift === nothing ? 0.0 : solver.w * drift.m / drift.q
+    P = _polarisation_coefficient(species, solver)
     k2 = @. ka^2 + kb^2 + kz^2
     r = @. ρ + P * (c * k2 * $F(B[pz].data) - im * (ka * Jb - kb * Ja))
     return r, k2, drift, sw
@@ -331,13 +353,13 @@ function charge_form_energy(species, sol::FieldSolution, grid::Grid, solver::EMS
     dV = _cell_volume(grid)
     magnetic = dV / solver.beta_i * sum(sum(abs2, sol.B[d].data) for d = 1:3)
     Ws = map(sp -> species_energy(sp, grid, sol.B), species)
-    drifts = filter(is_drift, collect(species))
-    polarisation = if isempty(drifts)
+    drift = drift_species(species)
+    polarisation = if drift === nothing
         zero(magnetic)
     else
         σ = -_fft_c(sum(sp -> moments_at(sp, grid, phase)[1], species), sw)
         kp2 = @. ka^2 + kb^2
-        dV / length(σ) * grid.b0^2 / (2 * solver.w * only(drifts).m) *
+        dV / length(σ) * grid.b0^2 / (2 * solver.w * drift.m) *
             sum(@. ifelse(iszero(kp2), zero(kp2), abs2(σ) / kp2))
     end
     return (magnetic = magnetic, species = Ws, polarisation = polarisation,
@@ -364,30 +386,31 @@ function step_charge_form!(
     damping_rate::Real = 0,
 )
     θ = 1 / 2 + damping_rate * dt
-    foreach(sp -> push_free!(sp, grid, dt, 1; phase, B = sol.B), species)
+    foreach(sp -> push_free!(sp, grid, dt, FirstHalf(); phase, B = sol.B), species)
     saved = map(_save, species)
+    P = _polarisation_coefficient(species, solver)
     responses = [stage_response(sp, grid, dt, θ; phase, B = sol.B) for sp in species]
-    solve_fields_moment_implicit!(sol, responses, grid, solver, dt; theta = θ)
+    solve_fields_moment_implicit!(sol, responses, grid, solver, dt; P, theta = θ)
 
-    if !all(r -> r.exact, responses)
+    if !all(exact_response, species)
         Ep = VectorField([copy(sol.Enew[d].data) for d = 1:3])
         Bp = apply_faraday!(VectorField([copy(sol.B[d].data) for d = 1:3]), Ep, grid, dt)
         for (i, sp) in enumerate(species)
-            responses[i].exact && continue
+            exact_response(sp) && continue
             Ja = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))[2]
             push_field!(sp, Ep, grid, dt; phase)
             Jb = moments_at(sp, grid, _stage_phase(sp, grid, dt, phase))[2]
-            push_free!(sp, grid, dt, 2; phase, B = Bp)
+            push_free!(sp, grid, dt, SecondHalf(); phase, B = Bp)
             ρ1, J1 = moments_at(sp, grid, _end_phase(sp, grid, dt, phase))
-            responses[i] = _with_defect(responses[i], Ja, Jb, ρ1, J1, Ep, grid, θ)
+            responses[i] = _with_defect(responses[i], is_drift(sp), Ja, Jb, ρ1, J1, Ep, grid, θ)
             _restore!(sp, saved[i])
         end
-        solve_fields_moment_implicit!(sol, responses, grid, solver, dt; theta = θ)
+        solve_fields_moment_implicit!(sol, responses, grid, solver, dt; P, theta = θ)
     end
 
     foreach(sp -> push_field!(sp, sol.Enew, grid, dt; phase), species)
     apply_faraday!(sol.B, sol.Enew, grid, dt)
-    foreach(sp -> push_free!(sp, grid, dt, 2; phase, B = sol.B), species)
+    foreach(sp -> push_free!(sp, grid, dt, SecondHalf(); phase, B = sol.B), species)
     sol.E .= sol.Enew
     return nothing
 end

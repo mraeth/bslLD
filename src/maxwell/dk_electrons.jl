@@ -1,4 +1,4 @@
-# Linear drift-kinetic model, the first step towards a full DK species model.
+# Linear drift-kinetic species model.
 #
 # State δF(x, v∥), perturbation of B*∥ f around n0 = 1, on its own 1V grid (the x axes of the
 # field grid and one velocity axis along B, in units of 1/√m). Maxwellian F0 with temperature
@@ -58,7 +58,7 @@ end
 
 _dk_dv(md::LinearDK) = md.grid.delta[length(md.grid.xaxes)+1]
 
-function push_free!(sp::LinearDKSpecies, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
+function push_free!(sp::LinearDKSpecies, grid::Grid, dt::Real, ::StepHalf; phase = 0, B = nothing)
     B === nothing && throw(ArgumentError("LinearDK streaming needs B (the Jacobian part F0 δB∥ does not stream)"))
     md = getfield(sp, :model)
     pz = md.grid.Bdir
@@ -100,12 +100,9 @@ function species_energy(sp::LinearDKSpecies, grid::Grid, B)
     return prod(md.grid.delta) * md.T_e / 2 * sum(δf .^ 2 ./ F0)
 end
 
-_save(sp::LinearDKSpecies) = copy(sp.dist.data)
-_restore!(sp::LinearDKSpecies, s) = (sp.dist.data .= s; sp)
-_stage_phase(::LinearDKSpecies, grid, dt, phase) = phase
-_end_phase(::LinearDKSpecies, grid, dt, phase) = phase
-
 response_class(::LinearDK) = Drift()
+exact_response(md::LinearDK) = md.method isa Fourier   # Lagrange streaming gets the corrector
+backend_copy(md::LinearDK) = LinearDK(backend_copy(md.dist), md.grid, md.T_e, md.c0, md.c1, md.method)
 
 drift_density_hat(sp::LinearDKSpecies, sw) =
     _fft_c(compute_density(sp.dist, getfield(sp, :model).grid).data, sw)
@@ -148,11 +145,9 @@ function stage_response(sp::LinearDKSpecies, grid::Grid, dt, θ; phase = 0, B = 
         @. G0 += dv * cis(-kz * vth * v[j] * dt / 2) * F0[j]
         @. G1 += dv * cis(-kz * vth * v[j] * dt / 2) * dF0[j]
     end
-    c(x) = fill!(similar(Z), x)
-    J = ((Z, Z, c(q / b0), Z), (Z, c(-q / b0), Z, Z), (q .* U, Z, Z, c(θ * dt * q^2 / m)))
+    J = _drift_current(q, m, b0, θ, dt, U, Z)
     Bz = F(B[pz].data)
-    rho = (@.(q * (Nd + (1 - G0) * Bz / b0)), @.(q * dt / b0 * im * kb + 0 * Z), @.(-q * dt / b0 * im * ka + 0 * Z),
+    rho = (@.(q * (Nd + (1 - G0) * Bz / b0)), _drift_exb_density(q, b0, dt, ka, kb, Z)...,
            @.(-q * dt * q * vth * G1))
-    return (J = J, rho = rho, Jp = (_affine(Z), _affine(Z)), drift = (q, m),
-            exact = md.method isa Fourier)
+    return (J = J, rho = rho, Jp = (_affine(Z), _affine(Z)))
 end

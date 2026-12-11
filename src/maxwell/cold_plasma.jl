@@ -31,6 +31,8 @@ function ColdFluid(grid::Grid, closure::FluidClosure)
     return ColdFluid(closure, delta_n, u)
 end
 
+backend_copy(md::ColdFluid) = ColdFluid(md.closure, backend_copy(md.delta_n), backend_copy(md.u))
+
 const FluidSpecies{C} = Species{<:AbstractFloat,<:ColdFluid{C}}
 const ColdIonFluid = FluidSpecies{LorentzFluid}
 ColdIonFluid(grid::Grid) = Species(ColdFluid(grid, LorentzFluid()))
@@ -120,23 +122,23 @@ function step_cold!(
 end
 
 # ── X–C–X building blocks (charge form) ──────────────────────────────────────
-# Field-free half step (`half` = 1 before the kick, 2 after) and the kick by the stage field.
+# Field-free half step (`FirstHalf()` before the kick, `SecondHalf()` after) and the kick by the stage field.
 # The cold fluids ignore `phase` (gyration is explicit).
 
-function push_free!(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing)
-    θ = fluid.q / fluid.m * grid.b0 * dt / 2
-    if half == 1
-        _advance_n_half!(fluid, grid, dt)
-        _rotate_u!(fluid, grid, θ)
-    else
-        _rotate_u!(fluid, grid, θ)
-        _advance_n_half!(fluid, grid, dt)
-    end
+function push_free!(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt::Real, ::FirstHalf; phase = 0, B = nothing)
+    _advance_n_half!(fluid, grid, dt)
+    _rotate_u!(fluid, grid, fluid.q / fluid.m * grid.b0 * dt / 2)
+    return fluid
+end
+
+function push_free!(fluid::FluidSpecies{LorentzFluid}, grid::Grid, dt::Real, ::SecondHalf; phase = 0, B = nothing)
+    _rotate_u!(fluid, grid, fluid.q / fluid.m * grid.b0 * dt / 2)
+    _advance_n_half!(fluid, grid, dt)
     return fluid
 end
 
 # Parallel flux only: δu⊥ is not state and stays zero.
-push_free!(fluid::FluidSpecies{DriftFluid}, grid::Grid, dt::Real, half::Int; phase = 0, B = nothing) =
+push_free!(fluid::FluidSpecies{DriftFluid}, grid::Grid, dt::Real, ::StepHalf; phase = 0, B = nothing) =
     (_advance_n_half!(fluid, grid, dt); fluid)
 
 function push_field!(fluid::FluidSpecies{LorentzFluid}, E::VectorField, grid::Grid, dt::Real; phase = 0)

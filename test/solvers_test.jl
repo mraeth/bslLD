@@ -562,47 +562,13 @@ end
     grid1d(L, Nx) = bslLD.Grid([0.0, -1.0, -1.0], [L, 1.0, 1.0], [Nx, 1, 1], 1, 1.0, 3)
     zero3(Nx) = bslLD.VectorField([bslLD.ScalarField(zeros(Nx)) for _ = 1:3])
 
-    @testset "Argument validation" begin
-        solver = bslLD.EMSolverDKPolDensity(beta_i, mu)
-        sol = bslLD.FieldSolution(zero3(8), zero3(8))
-        rho = bslLD.ScalarField(ones(8))
-        J = bslLD.VectorField([zeros(8), zeros(8)])
-        g_par = bslLD.Grid([0.0, -1.0, -1.0], [2pi, 1.0, 1.0], [8, 1, 1], 1, 1.0, 1)
-        @test_throws ArgumentError bslLD.solve_fields!(sol, bslLD.Moments(rho, J), g_par, solver, 0.1)
-        @test_throws ArgumentError bslLD.solve_fields!(sol, bslLD.Moments(rho), grid1d(2pi, 8), solver, 0.1)
-    end
-
-    @testset "Quasineutral B_z, single mode" begin
-        Nx, L, m, w = 32, 4pi, 3, 0.7
-        grid = grid1d(L, Nx)
-        x = collect(grid.xaxes[1])
-        k = 2pi * m / L
-        rho = bslLD.ScalarField(1 .+ 1e-3 .* cos.(k .* x))
-        J = bslLD.VectorField([zeros(Nx), 2e-3 .* sin.(k .* x)])
-        B = zero3(Nx)
-        bslLD.quasineutral_B!(B, rho, J, grid, bslLD.EMSolverDKPolDensity(beta_i, mu; w))
-        # (1 + wμck²) B = δn + ∂_x(wμ J_y)
-        expected = (1e-3 .* cos.(k .* x) .+ w * mu * 2e-3 * k .* cos.(k .* x)) ./ (1 + w * mu * c * k^2)
-        @test maximum(abs.(B[3].data .- expected)) < 1e-15
-    end
-
-    @testset "k = 0 balance" begin
-        Nx = 8
-        grid = grid1d(2pi, Nx)
-        sol = bslLD.FieldSolution(zero3(Nx), zero3(Nx))
-        moments = bslLD.Moments(bslLD.ScalarField(ones(Nx)), bslLD.VectorField([fill(0.3, Nx), fill(0.7, Nx)]))
-        bslLD.solve_fields!(sol, moments, grid, bslLD.EMSolverDKPolDensity(beta_i, mu), 0.1)
-        @test maximum(abs.(sol.Enew[1].data .+ 0.7)) < 1e-14
-        @test maximum(abs.(sol.Enew[2].data .- 0.3)) < 1e-14
-    end
-
     @testset "Quasineutral electrons, oblique single mode" begin
         N, Lx, Lz, w = 8, 4pi, 8pi, 0.7
         grid = bslLD.Grid([0.0, 0.0, -1.0, -1.0], [Lx, Lz, 1.0, 1.0], [N, N, 1, 1], 2, 1.0, 2)
         X = [x for x in Iterators.product(grid.xaxes...)]
         kx, kz = 2pi / Lx, 2pi / Lz
         ph = [kx * x + kz * z for (x, z) in X]
-        solver = bslLD.EMSolverDKPolDensity(beta_i, mu; w)
+        solver = bslLD.EMSolverDKPolDensity(beta_i; w)
         # Bdir = 2: b̂ = x2, right-handed perpendicular frame (a, b) = (x3, x1)
         ions = bslLD.ColdIonFluid(grid)
         ions.delta_n.data .= 1e-3 .* cos.(ph)
@@ -628,7 +594,7 @@ end
         dims = Tuple(length(ax) for ax in grid.xaxes)
         ph = [sum((kp, kz)[1:length(x)] .* x) for x in Iterators.product(grid.xaxes...)]
         z3() = bslLD.VectorField([bslLD.ScalarField(zeros(dims)) for _ = 1:3])
-        solver = bslLD.EMSolverDKPolDensity(beta_i, mu; w)
+        solver = bslLD.EMSolverDKPolDensity(beta_i; w)
         state(fl, el, sol) = (fl.delta_n, fl.u..., sol.B..., el.delta_n, el.u[grid.Bdir])
         amp(a) = sum(a .* exp.(-im .* ph)) / length(a)
         G = zeros(ComplexF64, 9, 9)
@@ -688,6 +654,58 @@ end
         iszero(kz) && @test ω2[1] ≈ ω_cold(w, kp) rtol = 5e-4
     end
 
+    # Kinetic ions (full orbit, 1D2v, T_i = 1) with cold drift electrons, k ⊥ b̂. At k⊥ρ_i ≪ 1 the
+    # compressional branch is the cold one plus the ion perpendicular pressure (two degrees of
+    # freedom, γ = 2): ω² = ω_cold² + 2 k² T_i. Checks the kinetic push_free!/push_field!/moments_at
+    # path of `step_charge_form!` and quasineutrality at the new time level.
+    @testset "Kinetic ions: compressional branch and quasineutrality" begin
+        kp, w, dt, T, Nx, Nv, vm = 0.2, 1.0, 0.05, 40.0, 8, 24, 5.0
+        grid = bslLD.Grid([0.0, -vm, -vm], [2pi / kp, vm, vm], [Nx, Nv, Nv], 1, 1.0, 3)
+        x = collect(grid.xaxes[1])
+        ions = bslLD.Distribution(grid, 0.0; initFuncx = x -> 1 + 1e-4 * cos(kp * x))
+        el = cold_electrons(grid)
+        sol = bslLD.FieldSolution(zero3(Nx), zero3(Nx))
+        solver = bslLD.EMSolverDKPolDensity(beta_i; w)
+        sol.B[3].data .= 1e-4 .* cos.(kp .* x) ./ (1 + w * mu * c * kp^2)
+        bslLD.quasineutral_drift!((ions, el), sol.B, grid, solver)
+        ts, ys, qn = Float64[], Float64[], 0.0
+        for n = 1:round(Int, T / dt)
+            bslLD.step_charge_form!((ions, el), sol, grid, solver, dt; phase = (n - 1) * dt)
+            qn = max(qn, bslLD.quasineutrality_residual((ions, el), sol.B, grid, solver; phase = n * dt))
+            push!(ts, n * dt)
+            push!(ys, 2 * sum(sol.B[3].data .* cos.(kp .* x)) / Nx)
+        end
+        # least-squares frequency of B_z(t) = a cos ωt + b sin ωt
+        misfit(ω) = (A = [cos.(ω .* ts) sin.(ω .* ts)]; norm(ys - A * (A \ ys)))
+        ωs = 0.3:0.0005:0.6
+        ω_fit = ωs[argmin(misfit.(ωs))]
+        @test ω_fit ≈ sqrt(ω_cold(w, kp)^2 + 2kp^2) rtol = 1e-2
+        @test qn < 1e-9
+    end
+
+    @testset "backend_copy of species and exactness trait" begin
+        grid = grid1d(2pi, 8)
+        kin = bslLD.Distribution(grid, 0.1)
+        fluid = bslLD.ColdIonFluid(grid)
+        el = cold_electrons(grid)
+        dk = bslLD.Species(bslLD.LinearDK(grid; T_e = 0.2, Nv = 16); q = -1, m = mu)
+        fluid.delta_n.data .= 0.3
+        el.u[3].data .= 0.1
+        for (sp, state) in ((kin, s -> s.dist.data), (fluid, s -> s.delta_n.data),
+                            (el, s -> s.u[3].data), (dk, s -> s.dist.data))
+            cp = bslLD.backend_copy(sp)
+            @test typeof(cp) == typeof(sp)
+            @test (cp.m, cp.q) == (sp.m, sp.q)
+            @test state(cp) == state(sp)
+            @test state(cp) !== state(sp)                        # independent storage
+        end
+        @test !bslLD.exact_response(kin) && !bslLD.exact_response(fluid)
+        @test bslLD.exact_response(el) && bslLD.exact_response(dk)
+        @test bslLD.drift_species((fluid, el)) === el
+        @test bslLD.drift_species((fluid,)) === nothing
+        @test_throws ArgumentError bslLD.drift_species((el, dk))
+    end
+
     # θ = 1/2 + κ dt: the parallel-Ampère defect (λ = −1 at θ = 1/2) decays like −(1 − θ)/θ, i.e.
     # at rate ≈ 4κ; physical branches keep second order and are damped at rate ≈ κ (ω dt)².
     @testset "Stage shift θ = 1/2 + κ dt, k = ($kp, $kz)" for (kp, kz) in ((2.0, 0.0), (2.0, 0.5))
@@ -714,7 +732,7 @@ end
 
     @testset "Quasineutrality holds over time, oblique random seed" begin
         grid = bslLD.Grid([0.0, 0.0, -1.0, -1.0], [8pi, 16pi, 1.0, 1.0], [16, 16, 1, 1], 2, 1.0, 2)
-        solver = bslLD.EMSolverDKPolDensity(beta_i, mu)
+        solver = bslLD.EMSolverDKPolDensity(beta_i)
         z3() = bslLD.VectorField([bslLD.ScalarField(zeros(16, 16)) for _ = 1:3])
         fl, el, sol = bslLD.ColdIonFluid(grid), cold_electrons(grid), bslLD.FieldSolution(z3(), z3())
         fl.delta_n.data .= 1e-6 .* sin.(collect(grid.xaxes[1]) ./ 4 .+ collect(grid.xaxes[2])' ./ 8 .+ 0.3) .+
@@ -759,7 +777,7 @@ end
         return ions, el
     end
     function run(grid, model, dt, T)
-        solver = bslLD.EMSolverDKPolDensity(beta_i, mu)
+        solver = bslLD.EMSolverDKPolDensity(beta_i)
         ions, el = setup(grid, model)
         sol = bslLD.FieldSolution(z3(size(ions.delta_n.data)), z3(size(ions.delta_n.data)))
         bslLD.quasineutral_drift!((ions, el), sol.B, grid, solver)
@@ -790,9 +808,9 @@ end
         _, el = setup(grid, bslLD.LinearDK(grid2(8); T_e = 0.2, Nv = 32))
         B = z3((8, 8))
         B[2].data .= 2e-3 .* [sin(x / 4 + z / 8) for (x, z) in Iterators.product(grid.xaxes...)]
-        bslLD.push_free!(el, grid, dt, 1; B)
+        bslLD.push_free!(el, grid, dt, bslLD.FirstHalf(); B)
+        @test bslLD.exact_response(el)
         r = bslLD.stage_response(el, grid, dt, θ; B)
-        @test r.exact
         E = z3((8, 8))
         for d = 1:3
             E[d].data .= 1e-3 * d .* [cos(x / 2 - z / 4 + d) for (x, z) in Iterators.product(grid.xaxes...)]
@@ -800,7 +818,7 @@ end
         Ja = bslLD.moments_at(el, grid, 0)[2]
         bslLD.push_field!(el, E, grid, dt)
         Jb = bslLD.moments_at(el, grid, 0)[2]
-        bslLD.push_free!(el, grid, dt, 2; B = bslLD.apply_faraday!(B, E, grid, dt))
+        bslLD.push_free!(el, grid, dt, bslLD.SecondHalf(); B = bslLD.apply_faraday!(B, E, grid, dt))
         ρ1 = bslLD.moments_at(el, grid, 0)[1]
         a, b, pz = bslLD._cf_frame(grid)
         sw, _ = bslLD._cf_kviews(ρ1, grid)
@@ -818,14 +836,14 @@ end
         B[2].data .= 1e-3 .* [cos(x / 4 + z / 8) for (x, z) in Iterators.product(grid.xaxes...)]
         el.dist.data .= B[2].data .* reshape(bslLD._dk_maxwellian(md)[1], 1, 1, :)
         F = copy(el.dist.data)
-        bslLD.push_free!(el, grid, 0.1, 1; B)
+        bslLD.push_free!(el, grid, 0.1, bslLD.FirstHalf(); B)
         @test maximum(abs.(el.dist.data .- F)) < 1e-17
-        @test_throws ArgumentError bslLD.push_free!(el, grid, 0.1, 1)
+        @test_throws ArgumentError bslLD.push_free!(el, grid, 0.1, bslLD.FirstHalf())
     end
 
     @testset "k∥ = 0: identical to the drift fluid" begin
         grid = bslLD.Grid([0.0, -1.0, -1.0], [4pi, 1.0, 1.0], [8, 1, 1], 1, 1.0, 3)
-        solver = bslLD.EMSolverDKPolDensity(beta_i, mu)
+        solver = bslLD.EMSolverDKPolDensity(beta_i)
         x = collect(grid.xaxes[1])
         out = map((drift_fluid(grid), bslLD.LinearDK(grid; T_e = 1.0))) do model
             ions = bslLD.ColdIonFluid(grid)
@@ -866,7 +884,7 @@ end
     L = 4pi
     # ⊥ plane (x1, x2), b̂ = e3: k∥ = 0, where the energy is an invariant
     grid = bslLD.Grid([0.0, 0.0, -1.0, -1.0], [L, L, 1.0, 1.0], [N, N, 1, 1], 2, 1.0, 3)
-    solver = bslLD.EMSolverDKPolDensity(beta_i, mu)
+    solver = bslLD.EMSolverDKPolDensity(beta_i)
     x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])'
     k = 2pi / L
     wave(a, b, φ) = @. 1e-3 * cos(a * k * x + b * k * y + φ)

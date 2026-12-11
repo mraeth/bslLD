@@ -146,13 +146,19 @@ ion_moments(f::bslLD.ColdIonFluid, grid, φ) = bslLD.compute_moments(f, grid)
 ion_moments(f, grid, φ) = bslLD.Moments(bslLD.compute_density(f, grid), bslLD.compute_current(f, grid, φ))
 
 # Quasineutral start. 1D, k ⊥ b̂: B_z in balance with the ions, with frozen-in electrons δN_e = δB_z
-# (w = 0 unless the solver keeps the polarisation density). EMSolverDKPolDensity: δN_e of the
-# electron fluid from quasineutrality.
+# (w = 0 unless the solver keeps the polarisation density, then the electron mass μ of `el` enters):
+# (1 + w μ c k²) B̂_z = n̂_i + i k w μ Ĵ_iy, c = 2/β_i; the k = 0 mode is kept. EMSolverDKPolDensity: δN_e of
+# the electron fluid from quasineutrality.
 function quasineutral_start!(sol, ions, el, grid, solver)
     w = solver isa bslLD.EMSolverDKPolDensity ? solver.w : 0.0
     m = ion_moments(ions, grid, 0.0)
-    bslLD.spatial_ndims(grid) == 1 && grid.Bdir == 3 &&
-        bslLD.quasineutral_B!(sol.B, m.rho, m.J, grid, bslLD.EMSolverDKPolDensity(solver.beta_i, solver.mu; w))
+    if bslLD.spatial_ndims(grid) == 1 && grid.Bdir == 3
+        x = collect(grid.xaxes[1]); N = length(x); k = 2π .* fftfreq(N, 1 / (x[2] - x[1]))
+        a, c = w * (el === nothing ? 0.0 : el.m), 2 / solver.beta_i
+        Bh = fft(sol.B[3].data)
+        @. Bh = ifelse(iszero(k), Bh, (fft(m.rho.data) + im * k * a * fft(m.J[2].data)) / (1 + a * c * k^2))
+        sol.B[3].data .= real.(ifft(Bh))
+    end
     el === nothing || bslLD.quasineutral_drift!((ions, el), sol.B, grid, solver)
 end
 
@@ -797,7 +803,7 @@ grid_pc = bslLD.Grid([0.0, -1.0, -1.0], [20π, 1.0, 1.0], [64, 1, 1], 1, 1.0, 3)
 pol_cold = [
     ("DKNoPol",      bslLD.EMSolverDKNoPol(β_pc, μ_pc),      dperp(darwin_model(β_pc, μ_pc, KDR.Cold()), :perp)),
     ("DKPol (E2)",   bslLD.EMSolverDKPol(β_pc, μ_pc),        dperp(darwin_model(β_pc, μ_pc, KDR.Cold(); pol=true), :perp)),
-    ("DKPolDensity", bslLD.EMSolverDKPolDensity(β_pc, μ_pc), dperp_poldensity(β_pc, μ_pc, KDR.Cold())),
+    ("DKPolDensity", bslLD.EMSolverDKPolDensity(β_pc), dperp_poldensity(β_pc, μ_pc, KDR.Cold())),
 ]
 diags_pc = [run_sim(β_pc, μ_pc, dt_pc, Tmax_pc, grid_pc; stepper=bslLD.step_cold!, solver, ε=1e-7, seed_field=:n)
             for (_, solver, _) in pol_cold]
@@ -845,7 +851,7 @@ The table gives the relative frequency error of the simulated spectral peaks aga
 ```julia; echo=false, results="hidden", label="sim-pol-kin"
 β_pk = [0.05, 0.5]; μ_pk = 0.01; dt_pk = 0.01; Tmax_pk = 100.0
 diags_pk = [run_sim(β, μ_pk, dt_pk, Tmax_pk, grid_perp_kin; stepper=stepQN!,
-                    solver=bslLD.EMSolverDKPolDensity(β, μ_pk), T=T_kin, seed_field=:n) for β in β_pk]
+                    solver=bslLD.EMSolverDKPolDensity(β), T=T_kin, seed_field=:n) for β in β_pk]
 ```
 
 ```julia; echo=false, label="fig-pol-kin", fig_cap="Kinetic ions with DKPolDensity electrons, k ⊥ b̂, μ=0.01: density spectra with the KineticDR branches of the same model (white: cold ions, colored: full-orbit ions). Dashed: ω_LH = 10 Ωᵢ."
@@ -909,7 +915,7 @@ end
 
 # Physical eigenvalues: |λ| > 1/2 (λ ≈ 0 are projected quasineutrality defects), 0.05 < Re ω < π/(2dt).
 function step_modes(kp, kz, dt; w=1.0)
-    λ = eigvals(step_map(kp, kz, dt, bslLD.EMSolverDKPolDensity(β_ob, μ_ob; w)))
+    λ = eigvals(step_map(kp, kz, dt, bslLD.EMSolverDKPolDensity(β_ob; w)))
     ω = im .* log.(λ) ./ dt
     sel = @. abs(λ) > 0.5 && 0.05 < real(ω) < π/(2dt)
     return sort(collect(zip(real.(ω[sel]), abs.(λ[sel]))))
@@ -931,7 +937,7 @@ conv_ob = [(dt, step_modes(2.0, kz_ob, dt)) for dt in dts_ob]
 # 2D random-seed run: quasineutrality residual over time
 function oblique_run(dt, Tmax; N=32)
     grid = bslLD.Grid([0.0, 0.0, -1.0, -1.0], [8π, 16π, 1.0, 1.0], [N, N, 1, 1], 2, 1.0, 2)
-    solver = bslLD.EMSolverDKPolDensity(β_ob, μ_ob)
+    solver = bslLD.EMSolverDKPolDensity(β_ob)
     Random.seed!(3)
     fl, el = bslLD.ColdIonFluid(grid), cold_electrons(grid, μ_ob)
     z3() = bslLD.VectorField([bslLD.ScalarField(zeros(N, N)) for _ in 1:3])
@@ -949,7 +955,7 @@ run_ob = oblique_run(0.01, 50.0)
 
 # Stage shift θ = 1/2 + κ dt at k = (2, 0.5): defect eigenvalue and physical frequencies, damping
 function shift_modes(κ, dt)
-    λ = eigvals(step_map(2.0, kz_ob, dt, bslLD.EMSolverDKPolDensity(β_ob, μ_ob); κ))
+    λ = eigvals(step_map(2.0, kz_ob, dt, bslLD.EMSolverDKPolDensity(β_ob); κ))
     ω = im .* log.(λ) ./ dt
     phys = sort([o for (o, l) in zip(ω, λ) if abs(l) > 0.5 && 0.05 < real(o) < π/(2dt)], by=real)
     return λ[argmin(abs.(λ .+ 1))], phys
@@ -1021,7 +1027,7 @@ function kinetic_qn_run(dt, κ; seed=42)
     el = cold_electrons(grid_cv2, μ_cv2)
     z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx)) for _ in 1:3])
     sol = bslLD.FieldSolution(z3(), z3())
-    solver = bslLD.EMSolverDKPolDensity(β_cv2, μ_cv2)
+    solver = bslLD.EMSolverDKPolDensity(β_cv2)
     quasineutral_start!(sol, ions, el, grid_cv2, solver)
     simTime = bslLD.SimulationTime(dt, Tmax_cv2)
     qn = 0.0
@@ -1090,13 +1096,13 @@ Two observations from separate runs (scripts not part of this file):
 
 ### Time-step limit
 
-The term is stiff: the compressional branch reaches $\omega_{LH}$. The note (§8) estimates that a field solve which takes the ion density as given (lagged) is limited to $\Omega_i\Delta t \lesssim 1/\omega_{cap}$. `solve_fields!` for `EMSolverDKPolDensity` is that lagged form: $B_z^{n+1}$ from the current moments, $E_y$ from its difference to $B_z^n$, inside the first-order V–X–C–X–V cold step. The moment-implicit step treats the ion response to the stage field implicitly. Below, a single cold mode near the cap ($k\rho_i = 3$, $\beta = 0.05$, $\omega \approx 8.9\,\Omega_i$) is run for $t = 20$ with both forms.
+The term is stiff: the compressional branch reaches $\omega_{LH}$. The note (§8) estimates that a field solve which takes the ion density as given (lagged) is limited to $\Omega_i\Delta t \lesssim 1/\omega_{cap}$; an earlier prototype of that form, no longer in the package, grew at $\approx\omega^2\Delta t/4$ at every $\Delta t$ (a forward-Euler-type instability of the explicit ion response). The moment-implicit step treats the ion response to the stage field implicitly. Below, a single cold mode near the cap ($k\rho_i = 3$, $\beta = 0.05$, $\omega \approx 8.9\,\Omega_i$) is run for $t = 20$ with the moment-implicit step.
 
-```julia; echo=false, label="fig-pol-dt", fig_cap="Growth of a single cold mode over t = 20 vs Ωᵢ dt (k ρᵢ = 3, β = 0.05, μ = 0.01, ω ≈ 8.9 Ωᵢ): lagged charge-form solve vs the moment-implicit X–C–X step. Dashed: Ωᵢ dt = 1/ω_LH."
+```julia; echo=false, label="fig-pol-dt", fig_cap="Growth of a single cold mode over t = 20 vs Ωᵢ dt (k ρᵢ = 3, β = 0.05, μ = 0.01, ω ≈ 8.9 Ωᵢ) for the moment-implicit X–C–X step. Dashed: Ωᵢ dt = 1/ω_LH."
 
 function cold_mode_growth(step, dt; k=3.0, β=0.05, μ=0.01, Tmax=20.0, Nx=32, m=4)
     grid = bslLD.Grid([0.0, -1.0, -1.0], [2π*m/k, 1.0, 1.0], [Nx, 1, 1], 1, 1.0, 3)
-    solver = bslLD.EMSolverDKPolDensity(β, μ)
+    solver = bslLD.EMSolverDKPolDensity(β)
     fluid = bslLD.ColdIonFluid(grid); fluid.delta_n.data .= 1e-6 .* cos.(k .* collect(grid.xaxes[1]))
     el = cold_electrons(grid, μ)
     z() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx)) for _ in 1:3])
@@ -1110,35 +1116,25 @@ function cold_mode_growth(step, dt; k=3.0, β=0.05, μ=0.01, Tmax=20.0, Nx=32, m
     end
     return amax / 1e-6
 end
-lagged(fluid, _, sol, grid, solver, dt) = bslLD.step_cold!(fluid, sol, grid, solver, dt)
 moment_implicit(fluid, el, sol, grid, solver, dt) = bslLD.step_charge_form!((fluid, el), sol, grid, solver, dt)
 dts_pol = [0.01, 0.02, 0.05, 0.08, 0.1, 0.12, 0.15, 0.2, 0.3]
-growth = Dict(name => [cold_mode_growth(st, dt) for dt in dts_pol]
-              for (name, st) in (("lagged", lagged), ("moment-implicit", moment_implicit)))
+growth = [cold_mode_growth(moment_implicit, dt) for dt in dts_pol]
 
 fig = Figure(size=(700, 400))
 ax = Axis(fig[1,1], xlabel="Ωᵢ dt", ylabel="max|δn| / δn(0)", xscale=log10, yscale=log10,
           title="Stability of the charge-form step")
-for (ci, name) in enumerate(("lagged", "moment-implicit"))
-    g = growth[name]; ok = isfinite.(g)
-    scatterlines!(ax, dts_pol[ok], g[ok]; color=WONG[ci+1], label=name)
-    any(.!ok) && scatter!(ax, dts_pol[.!ok], fill(1e6, count(.!ok)); color=WONG[ci+1], marker=:xcross, markersize=12)
-end
+ok = isfinite.(growth)
+scatterlines!(ax, dts_pol[ok], growth[ok]; color=WONG[2])
+any(.!ok) && scatter!(ax, dts_pol[.!ok], fill(1e6, count(.!ok)); color=WONG[2], marker=:xcross, markersize=12)
 vlines!(ax, [0.1]; color=:gray, linestyle=:dash)
-axislegend(ax; position=:lt)
 fig
 ```
 
 Crosses at the top mark runs that blew up (|δn| > 1).
 
 ```julia; echo=false, results="markup", label="tab-pol-dt"
-ω_dt = sqrt((2/0.05) * 9 * 1.01 / (1.01 + 0.01 * (2/0.05) * 9))   # cold DKPolDensity root at kρᵢ = 3
-for (dt, g) in zip(dts_pol, growth["lagged"])
-    isfinite(g) && println("lagged, Ωᵢdt = $dt: growth rate ln(growth)/t = ", round(log(g)/20, sigdigits=3),
-                           ",  ω²dt/4 = ", round(ω_dt^2*dt/4, sigdigits=3))
-end
-println("moment-implicit: bounded (max|δn|/δn(0) ≤ ", round(maximum(filter(isfinite, growth["moment-implicit"])), sigdigits=3),
-        ") up to Ωᵢdt = ", maximum(dts_pol[isfinite.(growth["moment-implicit"])]))
+println("moment-implicit: bounded (max|δn|/δn(0) ≤ ", round(maximum(filter(isfinite, growth)), sigdigits=3),
+        ") up to Ωᵢdt = ", maximum(dts_pol[isfinite.(growth)]))
 ```
 
-The lagged form is not conditionally stable: its growth rate is $\approx\omega^2\Delta t/4$ at every $\Delta t$, a forward-Euler-type instability of the explicit ion response, so it is useless even below $1/\omega_{cap}$. The moment-implicit step stays bounded at every tested $\Delta t$, up to $\Omega_i\Delta t = 0.3 = 3/\omega_{LH}$. (The 1D step of commit `8478822`, with $B_z$ reset from quasineutrality, was bounded only up to about $2/\omega_{LH}$.) Larger steps were not tested. The scheme is the implicit midpoint rule for the linear part, so unresolved $\omega_{LH}$ oscillations are not damped.
+The moment-implicit step stays bounded at every tested $\Delta t$, up to $\Omega_i\Delta t = 0.3 = 3/\omega_{LH}$. (The 1D step of commit `8478822`, with $B_z$ reset from quasineutrality, was bounded only up to about $2/\omega_{LH}$.) Larger steps were not tested. The scheme is the implicit midpoint rule for the linear part, so unresolved $\omega_{LH}$ oscillations are not damped.
