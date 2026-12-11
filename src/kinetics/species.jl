@@ -66,8 +66,11 @@ function Base.getproperty(sp::Species, sym::Symbol)
     sym === :data && model isa DistributionModel && return model.dist.data
     return getproperty(model, sym)
 end
-Base.propertynames(sp::Species{<:Any,M}) where {M} =
-    (fieldnames(Species)..., propertynames(getfield(sp, :model))..., (M <: DistributionModel ? (:data,) : ())...)
+Base.propertynames(sp::Species{<:Any,M}) where {M} = (
+    fieldnames(Species)...,
+    propertynames(getfield(sp, :model))...,
+    (M <: DistributionModel ? (:data,) : ())...,
+)
 
 @inline thermal_velocity(s::Species) = inv(sqrt(s.m))
 @inline electric_acceleration_scale(s::Species) = s.q / sqrt(s.m)

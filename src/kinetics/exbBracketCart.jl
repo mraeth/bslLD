@@ -155,7 +155,8 @@ end
 # Species forwarding overloads
 ExBBracketPlan(sp::DistSpecies, grid::CartGrid) = ExBBracketPlan(sp.dist, grid)
 _get_exb_plan(sp::DistSpecies, grid::CartGrid) = _get_exb_plan(sp.dist, grid)
-exb_bracket(sp::DistSpecies, phi::ScalarField, grid::CartGrid) = exb_bracket(sp.dist, phi, grid)
+exb_bracket(sp::DistSpecies, phi::ScalarField, grid::CartGrid) =
+    exb_bracket(sp.dist, phi, grid)
 exb_bracket!(
     df::DistributionGrid,
     sp::DistSpecies,
@@ -197,5 +198,10 @@ exb_euler!(
     dt::Real,
     plan::ExBBracketPlan,
 ) = exb_euler!(f_out.dist, f_in.dist, phi, grid, dt, plan)
-exb_euler!(f_out::DistSpecies, f_in::DistSpecies, phi::ScalarField, grid::CartGrid, dt::Real) =
-    exb_euler!(f_out.dist, f_in.dist, phi, grid, dt)
+exb_euler!(
+    f_out::DistSpecies,
+    f_in::DistSpecies,
+    phi::ScalarField,
+    grid::CartGrid,
+    dt::Real,
+) = exb_euler!(f_out.dist, f_in.dist, phi, grid, dt)

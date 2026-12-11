@@ -17,8 +17,14 @@ end
 _free_phase(::FirstHalf) = 0.25
 _free_phase(::SecondHalf) = 0.75
 
-push_free!(sp::KineticSpecies, grid::CartGrid, dt::Real, half::StepHalf; phase = 0, B = nothing) =
-    (advectX!(sp, grid, _kinetic_time(sp, grid, dt, phase, _free_phase(half), 0.5)); sp)
+push_free!(
+    sp::KineticSpecies,
+    grid::CartGrid,
+    dt::Real,
+    half::StepHalf;
+    phase = 0,
+    B = nothing,
+) = (advectX!(sp, grid, _kinetic_time(sp, grid, dt, phase, _free_phase(half), 0.5)); sp)
 
 push_field!(sp::KineticSpecies, E::VectorField, grid::CartGrid, dt::Real; phase = 0) =
     (advectV!(sp, grid, _kinetic_time(sp, grid, dt, phase, 0.5, 1.0), E); sp)

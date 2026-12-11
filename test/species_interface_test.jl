@@ -8,8 +8,15 @@ using bslLD
     grid = bslLD.Grid([0.0, -vm, -vm], [L, vm, vm], [Nx, Nv, Nv], 1, 0.0, 3)
     xa, vxa, vya = collect(grid.xaxes[1]), collect(grid.vaxes[1]), collect(grid.vaxes[2])
     gauss(v) = exp(-v^2 / 2)
-    make(; m = 4.0, q = -2.0, u = 0.0) = bslLD.Distribution(grid, 0.0; m, q,
-        initFuncx = x -> 1 + 0.1 * cos(x), initFuncv = v -> gauss(v - u) / sqrt(2pi), initFuncv1 = v -> gauss(v) / sqrt(2pi))
+    make(; m = 4.0, q = -2.0, u = 0.0) = bslLD.Distribution(
+        grid,
+        0.0;
+        m,
+        q,
+        initFuncx = x -> 1 + 0.1 * cos(x),
+        initFuncv = v -> gauss(v - u) / sqrt(2pi),
+        initFuncv1 = v -> gauss(v) / sqrt(2pi),
+    )
 
     @testset "construction and forwarding" begin
         sp = make()
@@ -48,18 +55,26 @@ using bslLD
                 sp = make(; m, q)
                 f0 = copy(sp.dist.data)
                 bslLD.push_free!(sp, grid, dt, half; phase = 0.0)
-                ref = [(1 + 0.1 * cos(x - vx * vth * dt / 2)) * gauss(vx) * gauss(vy) / 2pi
-                       for x in xa, vx in vxa, vy in vya]
+                ref = [
+                    (1 + 0.1 * cos(x - vx * vth * dt / 2)) * gauss(vx) * gauss(vy) / 2pi for x in xa, vx in vxa, vy in vya
+                ]
                 @test maximum(abs, sp.dist.data .- ref) < 1e-8
                 @test maximum(abs, sp.dist.data .- f0) > 1e-4        # and the step does something
             end
             # Kick: a uniform E shifts the grid velocity by q E dt/√m, the Gaussian moves rigidly.
             E0 = 0.4
-            E = bslLD.VectorField([bslLD.ScalarField(fill(E0, Nx)), bslLD.ScalarField(zeros(Nx)), bslLD.ScalarField(zeros(Nx))])
+            E = bslLD.VectorField([
+                bslLD.ScalarField(fill(E0, Nx)),
+                bslLD.ScalarField(zeros(Nx)),
+                bslLD.ScalarField(zeros(Nx)),
+            ])
             sp = make(; m, q)
             bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
             a = q * E0 * dt / sqrt(m)
-            ref = [(1 + 0.1 * cos(x)) * gauss(vx - a) * gauss(vy) / 2pi for x in xa, vx in vxa, vy in vya]
+            ref = [
+                (1 + 0.1 * cos(x)) * gauss(vx - a) * gauss(vy) / 2pi for
+                x in xa, vx in vxa, vy in vya
+            ]
             @test maximum(abs, sp.dist.data .- ref) < 1e-8
         end
     end

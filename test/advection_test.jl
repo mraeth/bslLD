@@ -193,30 +193,57 @@ end
     stream_err(N, method) = begin
         g = bslLD.Grid([0.0, 0.0, -1.0], [4pi, 8pi, 1.0], [N, N, 16], 2, 1.0, 2)
         sf = bslLD.ScalarField(zeros(N, N, 17))
-        sp = bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,1,bslLD.Cart,typeof(sf)}(sf))
-        sp.dist.data .= [cos(z / 4 + x / 2) for x in g.xaxes[1], z in g.xaxes[2], v in g.vaxes[1]]
+        sp = bslLD.Species(
+            1.0,
+            1.0,
+            bslLD.DistributionGridImpl{2,1,bslLD.Cart,typeof(sf)}(sf),
+        )
+        sp.dist.data .=
+            [cos(z / 4 + x / 2) for x in g.xaxes[1], z in g.xaxes[2], v in g.vaxes[1]]
         t = bslLD.SimulationTime(0.3, 0.3)
         bslLD.advectX!(sp, g, t, 2; method, vdirs = (2,))
-        maximum(abs.(sp.dist.data .- [cos((z - 0.3v) / 4 + x / 2) for x in g.xaxes[1], z in g.xaxes[2], v in g.vaxes[1]]))
+        maximum(
+            abs.(
+                sp.dist.data .- [
+                    cos((z - 0.3v) / 4 + x / 2) for
+                    x in g.xaxes[1], z in g.xaxes[2], v in g.vaxes[1]
+                ],
+            ),
+        )
     end
     @test stream_err(8, bslLD.Fourier()) < 1e-13
     @test 30 < stream_err(16, bslLD.Lagrange(6)) / stream_err(32, bslLD.Lagrange(6)) < 80   # → 2^6
 
     # `vdirs = (2, 1)` on a 1d2v grid at a nonzero gyro-phase equals the identity map on swapped velocity axes
     # (covers the rotation index order, advectX! and advectV!).
-    let N = 8, Nv = 16, g = bslLD.Grid([0.0, -3.0, -3.0], [2pi, 3.0, 3.0], [N, Nv, Nv], 1, 1.0, 3)
+    let N = 8,
+        Nv = 16,
+        g = bslLD.Grid([0.0, -3.0, -3.0], [2pi, 3.0, 3.0], [N, Nv, Nv], 1, 1.0, 3)
+
         mk(swap) = begin
             sf = bslLD.ScalarField(zeros(N, Nv + 1, Nv + 1))
-            sp = bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{1,2,bslLD.Cart,typeof(sf)}(sf))
-            val(x, v1, v2) = exp(-(v1 - 0.4)^2 / 2 - (v2 + 0.3)^2 / 3) * (1 + 0.2 * cos(x)) * (1 + 0.3v1)
-            for (i, x) in enumerate(g.xaxes[1]), (j, a) in enumerate(g.vaxes[1]), (k, b) in enumerate(g.vaxes[2])
+            sp = bslLD.Species(
+                1.0,
+                1.0,
+                bslLD.DistributionGridImpl{1,2,bslLD.Cart,typeof(sf)}(sf),
+            )
+            val(x, v1, v2) =
+                exp(-(v1 - 0.4)^2 / 2 - (v2 + 0.3)^2 / 3) * (1 + 0.2 * cos(x)) * (1 + 0.3v1)
+            for (i, x) in enumerate(g.xaxes[1]),
+                (j, a) in enumerate(g.vaxes[1]),
+                (k, b) in enumerate(g.vaxes[2])
+
                 sp.dist.data[i, j, k] = swap ? val(x, b, a) : val(x, a, b)      # swapped: axis 1 holds direction 2
             end
             sp
         end
-        e = bslLD.VectorField([bslLD.ScalarField([0.1cos(x + d) for x in g.xaxes[1]]) for d = 1:3])
+        e = bslLD.VectorField([
+            bslLD.ScalarField([0.1cos(x + d) for x in g.xaxes[1]]) for d = 1:3
+        ])
         eswap = bslLD.VectorField([e[1], e[2], e[3]])
-        t = bslLD.SimulationTime(0.3, 0.3); t.phase = 0.8; t.fraction_dt = 0.5
+        t = bslLD.SimulationTime(0.3, 0.3)
+        t.phase = 0.8
+        t.fraction_dt = 0.5
         a, b = mk(true), mk(false)
         bslLD.advectX!(a, g, t; vdirs = (2, 1))
         bslLD.advectX!(b, g, t)

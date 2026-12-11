@@ -111,6 +111,8 @@ function moments_at(sp::KineticSpecies, grid::CartGrid, phase::Real)
     J = compute_current(sp, grid, phase)
     s = sp.q * thermal_velocity(sp)
     z = zero(J[1].data)
-    return (sp.q .* collect(compute_density(sp.dist, grid).data),
-            ntuple(d -> d <= length(J) ? s .* J[d].data : z, 3))
+    return (
+        sp.q .* collect(compute_density(sp.dist, grid).data),
+        ntuple(d -> d <= length(J) ? s .* J[d].data : z, 3),
+    )
 end

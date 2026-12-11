@@ -85,7 +85,8 @@ end
     delta_v = zero(eltype(ctx.k))
     rotation = R(ctx.grid.Bdir, ctx.electric_scale*ctx.phi)
     for dv = 1:length(ctx.e_components)
-        delta_v += ctx.e_components[dv][ixs...] * rotation[ctx.vdirs[ctx.dir], ctx.vdirs[dv]]
+        delta_v +=
+            ctx.e_components[dv][ixs...] * rotation[ctx.vdirs[ctx.dir], ctx.vdirs[dv]]
     end
     return delta_v
 end
@@ -287,8 +288,12 @@ The mirror planes sit at the first and last grid node, `x[1]` and `x[end]`.
 Mirror
 
 # Velocity components reversed by a mirror on spatial axis `dir`.
-@inline _mirror_flip(Bdir::Int, dir::Int, ::Val{NV}, vdirs = ntuple(identity, Val(NV))) where {NV} =
-    ntuple(d -> dir == Bdir ? vdirs[d] == Bdir : vdirs[d] != Bdir, Val(NV))
+@inline _mirror_flip(
+    Bdir::Int,
+    dir::Int,
+    ::Val{NV},
+    vdirs = ntuple(identity, Val(NV)),
+) where {NV} = ntuple(d -> dir == Bdir ? vdirs[d] == Bdir : vdirs[d] != Bdir, Val(NV))
 
 @inline function _flip_v(ctx, ivs::NTuple{NV,Int}) where {NV}
     return ntuple(d -> ctx.vflip[d] ? ctx.sizes_v[d] + 1 - ivs[d] : ivs[d], Val(NV))
@@ -820,13 +825,20 @@ _default_vdirs(grid::CartGrid) = ntuple(identity, length(grid.vaxes))
 # `vdirs` is a tuple (a Vector would not reach the GPU kernels) of one distinct physical direction in 1:3 per velocity axis.
 function _check_vdirs(grid::CartGrid, vdirs)
     NV = length(grid.vaxes)
-    (vdirs isa NTuple{NV,Int} && all(in(1:3), vdirs) && allunique(vdirs)) ||
-        throw(ArgumentError("vdirs = $vdirs: need a tuple of $NV distinct directions in 1:3"))
+    (vdirs isa NTuple{NV,Int} && all(in(1:3), vdirs) && allunique(vdirs)) || throw(
+        ArgumentError("vdirs = $vdirs: need a tuple of $NV distinct directions in 1:3"),
+    )
     return vdirs
 end
 
-function _x_context(sp::DistSpecies, grid::CartGrid, simTime::SimulationTime, dir, plan,
-                    vdirs = _default_vdirs(grid))
+function _x_context(
+    sp::DistSpecies,
+    grid::CartGrid,
+    simTime::SimulationTime,
+    dir,
+    plan,
+    vdirs = _default_vdirs(grid),
+)
     DT = eltype(sp.dist.data)
     sizes_x, sizes_v = _cartesian_axis_sizes(grid)
     NV = length(grid.vaxes)
