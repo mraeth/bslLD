@@ -559,3 +559,24 @@ function initialize_staggered_B!(sol::FieldSolution, grid::Grid, dt::Real)
     end
     return sol
 end
+
+# ── EMSolverDKPolDensity ──────────────────────────────────────────────────────
+#
+# Darwin, kinetic ions, drift-kinetic electrons with the polarisation density only (weight w).
+# Charge form: quasineutrality replaces the longitudinal part of Ampère's law and is imposed
+# at the new time level, not in rate form (∇·J = 0). The solve over explicit species
+# (charge_form.jl) uses, with c = 2/β_i and ⊥ Ampère, for the drift species d (electrons),
+#   Σ_s q_s n_s = w m_d ∇⊥·(N_d E⊥) = (w m_d / q_d) [c ΔB_∥ + b̂·∇×J_other⊥].
+# The electron mass is that of the drift species; the solver carries only β_i and the weight w.
+
+struct EMSolverDKPolDensity{T<:AbstractFloat} <: AbstractFieldSolver
+    beta_i::T
+    w::T
+end
+
+function EMSolverDKPolDensity(beta_i::Real; w::Real = 1.0)
+    T = promote_type(typeof(float(beta_i)), typeof(float(w)))
+    return EMSolverDKPolDensity{T}(T(beta_i), T(w))
+end
+
+_fft_c(x::AbstractArray, sw) = fft_spatial!(similar(x, Complex{eltype(x)}), x, sw)
