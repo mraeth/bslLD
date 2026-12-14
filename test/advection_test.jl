@@ -189,6 +189,75 @@ end
     @test f_default.data == f_fourier.data
     @test maximum(abs, f_default.data .- expected_x) < 1e-10
 
+    # One velocity axis along Bdir = 2 (`vdirs`): streams x2, exact (Fourier) or to the stencil order.
+    stream_err(N, method) = begin
+        g = bslLD.Grid([0.0, 0.0, -1.0], [4pi, 8pi, 1.0], [N, N, 16], 2, 1.0, 2)
+        sf = bslLD.ScalarField(zeros(N, N, 17))
+        sp = bslLD.Species(
+            1.0,
+            1.0,
+            bslLD.DistributionGridImpl{2,1,bslLD.Cart,typeof(sf)}(sf),
+        )
+        sp.dist.data .=
+            [cos(z / 4 + x / 2) for x in g.xaxes[1], z in g.xaxes[2], v in g.vaxes[1]]
+        t = bslLD.SimulationTime(0.3, 0.3)
+        bslLD.advectX!(sp, g, t, 2; method, vdirs = (2,))
+        maximum(
+            abs.(
+                sp.dist.data .- [
+                    cos((z - 0.3v) / 4 + x / 2) for
+                    x in g.xaxes[1], z in g.xaxes[2], v in g.vaxes[1]
+                ],
+            ),
+        )
+    end
+    @test stream_err(8, bslLD.Fourier()) < 1e-13
+    @test 30 < stream_err(16, bslLD.Lagrange(6)) / stream_err(32, bslLD.Lagrange(6)) < 80   # → 2^6
+
+    # `vdirs = (2, 1)` on a 1d2v grid at a nonzero gyro-phase equals the identity map on swapped velocity axes
+    # (covers the rotation index order, advectX! and advectV!).
+    let N = 8,
+        Nv = 16,
+        g = bslLD.Grid([0.0, -3.0, -3.0], [2pi, 3.0, 3.0], [N, Nv, Nv], 1, 1.0, 3)
+
+        mk(swap) = begin
+            sf = bslLD.ScalarField(zeros(N, Nv + 1, Nv + 1))
+            sp = bslLD.Species(
+                1.0,
+                1.0,
+                bslLD.DistributionGridImpl{1,2,bslLD.Cart,typeof(sf)}(sf),
+            )
+            val(x, v1, v2) =
+                exp(-(v1 - 0.4)^2 / 2 - (v2 + 0.3)^2 / 3) * (1 + 0.2 * cos(x)) * (1 + 0.3v1)
+            for (i, x) in enumerate(g.xaxes[1]),
+                (j, a) in enumerate(g.vaxes[1]),
+                (k, b) in enumerate(g.vaxes[2])
+
+                sp.dist.data[i, j, k] = swap ? val(x, b, a) : val(x, a, b)      # swapped: axis 1 holds direction 2
+            end
+            sp
+        end
+        e = bslLD.VectorField([
+            bslLD.ScalarField([0.1cos(x + d) for x in g.xaxes[1]]) for d = 1:3
+        ])
+        t = bslLD.SimulationTime(0.3, 0.3)
+        t.phase = 0.8
+        t.fraction_dt = 0.5
+        a, b = mk(true), mk(false)
+        bslLD.advectX!(a, g, t; vdirs = (2, 1))
+        bslLD.advectX!(b, g, t)
+        @test maximum(abs, a.dist.data .- permutedims(b.dist.data, (1, 3, 2))) < 1e-12
+        a, b = mk(true), mk(false)
+        bslLD.advectV!(a, g, t, e; vdirs = (2, 1))
+        bslLD.advectV!(b, g, t, e)
+        @test maximum(abs, a.dist.data .- permutedims(b.dist.data, (1, 3, 2))) < 1e-12
+        # validation
+        for bad in ((1,), (1, 1), (1, 4), [1, 2], (0, 2))
+            @test_throws ArgumentError bslLD.advectX!(mk(false), g, t; vdirs = bad)
+            @test_throws ArgumentError bslLD.advectV!(mk(false), g, t, e; vdirs = bad)
+        end
+    end
+
     @test bslLD.Lagrange(8) === bslLD.Lagrange{8}()
     @test_throws ArgumentError bslLD.Lagrange(7)
     @test_throws ArgumentError bslLD.Lagrange(0)
@@ -254,6 +323,34 @@ end
                   (before[i, j1, j2] + before[i, nv1+1-j1, nv2+1-j2]) / 2
         end
         @test f.data[2:(end-1), :, :] ≈ before[2:(end-1), :, :]
+    end
+
+    @testset "the flipped velocity components follow vdirs" begin
+        # B along y (Bdir = 2), wall normal x: the mirror flips the components perpendicular to B only.
+        # With axis 1 holding direction 2 (`vdirs = (2, 1)`) the flip moves from axis 2 to axis 1, so the
+        # result equals the default map on swapped velocity axes.
+        gB = bslLD.Grid([0.0, -1.5, -1.5], [2pi, 1.5, 1.5], [nx, nvx, nvx], 1, 1.0, 2)
+        val(x, v1, v2) =
+            (1 + 0.3sin(x)) * exp(-(v1^2 + v2^2) / 2) * (1 + 0.2v1 + 0.4v2 + 0.1v1 * v2^2)
+        function mk(swap)
+            f = bslLD.Distribution(gB, 0.01)
+            for ix = 1:nx, j1 = 1:nv1, j2 = 1:nv2
+                w1, w2 = gB.vaxes[1][j1], gB.vaxes[2][j2]
+                f.data[ix, j1, j2] =
+                    swap ? val(gB.xaxes[1][ix], w2, w1) : val(gB.xaxes[1][ix], w1, w2)
+            end
+            return f
+        end
+        a, b = mk(true), mk(false)
+        bslLD.advectX!(a, gB, simTime; method = lag, boundary = mirror, vdirs = (2, 1))
+        bslLD.advectX!(b, gB, simTime; method = lag, boundary = mirror)
+        @test maximum(abs, a.data .- permutedims(b.data, (1, 3, 2))) < 1e-12
+        # the test is not vacuous: the wall acts, and the flip of one component differs from the flip of both
+        # (the default map on the same data without the swap gives another result)
+        c = mk(true)
+        bslLD.advectX!(c, gB, simTime; method = lag, boundary = mirror)
+        @test maximum(abs, c.data .- a.data) > 1e-3
+        @test maximum(abs, b.data .- mk(false).data) > 1e-3
     end
 
     @testset "rejected combinations" begin

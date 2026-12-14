@@ -1,7 +1,7 @@
 name = "bslLD"
 uuid = "21b943fe-774f-48dd-8390-10604a0548ba"
 authors = ["Mario Raeth <mario.raeth@ipp.mpg.de>"]
-version = "0.2.0"
+version = "0.3.0"
 
 [deps]
 AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
