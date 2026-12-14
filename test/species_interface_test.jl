@@ -142,6 +142,74 @@ using bslLD
         @test Jφ[2] ≈ -J0[1] .* sin(1.3) atol = 1e-8
     end
 
+    @testset "X–V–X step with uniform E (b0 = 0) is exact" begin
+        # Constant force a (physical, q E/m): the Strang step X(½) V(1) X(½) moves x by (v_before + v_after)/2 dt = v_after dt − a dt²/2,
+        # which is the exact flow, so one step equals the analytic map (no splitting error, no phase involved).
+        dt, E0 = 0.3, 0.4
+        for (m, q) in ((1.0, 1.0), (4.0, -2.0))
+            vth = 1 / sqrt(m)
+            sp = make(; m, q)
+            E = bslLD.VectorField([
+                bslLD.ScalarField(fill(E0, Nx)),
+                bslLD.ScalarField(zeros(Nx)),
+                bslLD.ScalarField(zeros(Nx)),
+            ])
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase = 0.0)
+            bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
+            bslLD.push_free!(sp, grid, dt, bslLD.SecondHalf(); phase = 0.0)
+            ag = q * E0 * dt / sqrt(m)                  # velocity shift in grid units
+            a_phys = q * E0 / m
+            ref = [
+                (1 + 0.1 * cos(x - (vx * vth * dt - a_phys * dt^2 / 2))) *
+                gauss(vx - ag) *
+                gauss(vy) / 2pi for x in xa, vx in vxa, vy in vya
+            ]
+            @test maximum(abs, sp.dist.data .- ref) < 1e-8
+        end
+    end
+
+    @testset "gyro-orbit limit (E = 0, b0 = 1): second order in dt" begin
+        # With E = 0 the V step is the identity and the steps only advance the gyro-phase. The x displacement over T is
+        # −∫ v_x dt with v_x = v1 cos ψ + v2 sin ψ, ψ = φ0 + Ω t; the scheme evaluates it with the midpoint rule at ¼ and ¾ of each
+        # step, so the error is O(dt²) over a fixed T (ratio 4 when dt is halved) and the displacement reaches the exact orbit.
+        gb = bslLD.Grid([0.0, -vm, -vm], [L, vm, vm], [Nx, Nv, Nv], 1, 1.0, 3)
+        v1a, v2a, xb = collect(gb.vaxes[1]), collect(gb.vaxes[2]), collect(gb.xaxes[1])
+        mkg() = bslLD.Distribution(
+            gb,
+            0.0;
+            m = 1.0,
+            q = 1.0,
+            initFuncx = x -> 1 + 0.1 * cos(x),
+            initFuncv = v -> gauss(v) / sqrt(2pi),
+            initFuncv1 = v -> gauss(v) / sqrt(2pi),
+        )
+        Ω = bslLD.gyro_frequency(mkg(), gb)
+        φ0, T = 0.7, 2.4
+        E0f = bslLD.VectorField([bslLD.ScalarField(zeros(Nx)) for _ = 1:3])
+        # exact displacement: ∫ v_x dt = [v1 (sin(φ0+ΩT) − sin φ0) + v2 (cos φ0 − cos(φ0+ΩT))]/Ω
+        shift(v1, v2) =
+            (v1 * (sin(φ0 + Ω * T) - sin(φ0)) + v2 * (cos(φ0) - cos(φ0 + Ω * T))) / Ω
+        ref = [
+            (1 + 0.1 * cos(x - shift(v1, v2))) * gauss(v1) * gauss(v2) / 2pi for
+            x in xb, v1 in v1a, v2 in v2a
+        ]
+        errs = Float64[]
+        for N in (4, 8, 16)
+            dt = T / N
+            sp = mkg()
+            for n = 1:N
+                ph = φ0 + (n - 1) * Ω * dt
+                bslLD.push_free!(sp, gb, dt, bslLD.FirstHalf(); phase = ph)
+                bslLD.push_field!(sp, E0f, gb, dt; phase = ph)
+                bslLD.push_free!(sp, gb, dt, bslLD.SecondHalf(); phase = ph)
+            end
+            push!(errs, maximum(abs, sp.dist.data .- ref))
+        end
+        @test errs[1] < 1e-3 && errs[3] < 1e-4
+        @test errs[1] / errs[2] > 3.5 && errs[2] / errs[3] > 3.5
+        @test errs[1] / errs[2] < 4.5 && errs[2] / errs[3] < 4.5
+    end
+
     @testset "moments_at of a drifting Maxwellian" begin
         u = 0.8
         for (m, q) in ((1.0, 1.0), (4.0, -2.0))
