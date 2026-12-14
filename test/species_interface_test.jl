@@ -147,6 +147,7 @@ using bslLD
         for (m, q) in ((1.0, 1.0), (4.0, -2.0))
             sp = make(; m, q, u)
             ρ, J = bslLD.moments_at(sp, grid, 0.0)
+            @test typeof(ρ) == typeof(J[1]) == typeof(J[3]) # all arrays where the distribution is
             n = [1 + 0.1 * cos(x) for x in xa]
             @test ρ ≈ q .* n atol = 1e-8                              # charge density q n
             @test J[1] ≈ q * bslLD.thermal_velocity(sp) * u .* n atol = 1e-8   # J = q n u v_th (u in units of 1/√m)

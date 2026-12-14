@@ -325,6 +325,34 @@ end
         @test f.data[2:(end-1), :, :] ≈ before[2:(end-1), :, :]
     end
 
+    @testset "the flipped velocity components follow vdirs" begin
+        # B along y (Bdir = 2), wall normal x: the mirror flips the components perpendicular to B only.
+        # With axis 1 holding direction 2 (`vdirs = (2, 1)`) the flip moves from axis 2 to axis 1, so the
+        # result equals the default map on swapped velocity axes.
+        gB = bslLD.Grid([0.0, -1.5, -1.5], [2pi, 1.5, 1.5], [nx, nvx, nvx], 1, 1.0, 2)
+        val(x, v1, v2) =
+            (1 + 0.3sin(x)) * exp(-(v1^2 + v2^2) / 2) * (1 + 0.2v1 + 0.4v2 + 0.1v1 * v2^2)
+        function mk(swap)
+            f = bslLD.Distribution(gB, 0.01)
+            for ix = 1:nx, j1 = 1:nv1, j2 = 1:nv2
+                w1, w2 = gB.vaxes[1][j1], gB.vaxes[2][j2]
+                f.data[ix, j1, j2] =
+                    swap ? val(gB.xaxes[1][ix], w2, w1) : val(gB.xaxes[1][ix], w1, w2)
+            end
+            return f
+        end
+        a, b = mk(true), mk(false)
+        bslLD.advectX!(a, gB, simTime; method = lag, boundary = mirror, vdirs = (2, 1))
+        bslLD.advectX!(b, gB, simTime; method = lag, boundary = mirror)
+        @test maximum(abs, a.data .- permutedims(b.data, (1, 3, 2))) < 1e-12
+        # the test is not vacuous: the wall acts, and the flip of one component differs from the flip of both
+        # (the default map on the same data without the swap gives another result)
+        c = mk(true)
+        bslLD.advectX!(c, gB, simTime; method = lag, boundary = mirror)
+        @test maximum(abs, c.data .- a.data) > 1e-3
+        @test maximum(abs, b.data .- mk(false).data) > 1e-3
+    end
+
     @testset "rejected combinations" begin
         f = seed((x, v1, v2) -> 1.0)
         e_field = bslLD.VectorField([fill(0.1, nx) for _ = 1:2])
