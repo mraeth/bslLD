@@ -1,7 +1,7 @@
-# The memory-saving chunked paths equal the unchunked ones to round-off: the Fourier sweeps in chunks (keyword `chunks` of
-# `advectX!`/`advectV!`), the velocity moments as one matrix product, and the padded E×B bracket in batches along v
-# (keyword `batches` of `exb_rk4!`). Runs on the active backend (the CPU in the suite; `use_cuda!()`/`use_amdgpu!()` before including it
-# on a GPU).
+# The memory-saving chunked paths equal the unchunked ones to round-off: the Fourier sweeps in chunks (`Fourier(chunks = n)`),
+# the velocity moments as one matrix product, and the padded E×B bracket in batches along v (`Padded(batches = n)`); and the
+# permuted-copy FFT fallback equals the direct plans. Runs on the active backend (the CPU in the suite; `use_cuda!()` or
+# `use_amdgpu!()` before including it on a GPU).
 using Test
 
 function _mc_species(grid, seed)
@@ -12,8 +12,8 @@ function _mc_species(grid, seed)
     return sp
 end
 
-@testset "memory chunks (M1–M3)" begin
-    @testset "M1 Fourier sweeps in chunks = all of f" begin
+@testset "memory chunks" begin
+    @testset "Fourier sweeps in chunks = all of f" begin
         for (lo, hi, N, nx) in (
             ([0.0, 0.0, -4.0, -4.0, -4.0], [2π, 3.0, 4.0, 4.0, 4.0], [12, 6, 9, 8, 7], 2),
             (
@@ -43,8 +43,8 @@ end
             ])
             res = map((1, 3, 8)) do nc
                 sp = _mc_species(grid, 1)
-                bslLD.advectV!(sp, grid, t, E; chunks = nc)
-                bslLD.advectX!(sp, grid, t; chunks = nc)
+                bslLD.advectV!(sp, grid, t, E; method = bslLD.Fourier(chunks = nc))
+                bslLD.advectX!(sp, grid, t; method = bslLD.Fourier(chunks = nc))
                 a = Array(sp.dist.data)
                 bslLD.release_advection_buffers!(sp.dist)
                 a
@@ -55,7 +55,24 @@ end
         end
     end
 
-    @testset "M2 velocity moments without f-sized temporaries" begin
+    @testset "permuted-copy FFT fallback = direct plans" begin
+        buf0 = bslLD.backend_array(
+            reshape(ComplexF64[sin(0.7i) + 1im * cos(0.3i^1.2) for i = 1:120], 5, 4, 6),
+        )
+        for d = 1:3
+            pf, pb = bslLD._permuted_plans(buf0, d, Ref{Any}(nothing))
+            df, db = bslLD.FFTW.plan_fft!(similar(buf0), d),
+            bslLD.FFTW.plan_bfft!(similar(buf0), d)
+            for (p, q) in ((pf, df), (pb, db))
+                a, b = copy(buf0), copy(buf0)
+                p * a
+                q * b
+                @test maximum(abs, Array(a) .- Array(b)) < 1e-13 * maximum(abs, Array(b))
+            end
+        end
+    end
+
+    @testset "velocity moments without f-sized temporaries" begin
         grid = bslLD.Grid(
             [0.0, 0.0, 0.0, -4.0, -4.0, -4.0],
             [2π, 3.0, 5.0, 4.0, 4.0, 4.0],
@@ -87,11 +104,11 @@ end
         end
     end
 
-    @testset "M3 padded E×B bracket in v batches = all of f" begin
+    @testset "padded E×B bracket in v batches = all of f (the last batch overlaps)" begin
         grid = bslLD.Grid(
             [0.0, 0.0, 0.0, -4.0],
             [2π, 3.0, 5.0, 4.0],
-            [12, 10, 4, 11],
+            [12, 10, 4, 10],
             3,
             1.0,
             3,
@@ -105,7 +122,7 @@ end
         )
         res = map((1, 4, 11)) do nb
             sp = _mc_species(grid, 3)
-            bslLD.exb_rk4!(sp.dist, φ, grid, 0.3; dealias = :pad, batches = nb)
+            bslLD.exb_rk4!(sp.dist, φ, grid, 0.3; dealias = bslLD.Padded(batches = nb))
             a = Array(sp.dist.data)
             bslLD.release_advection_buffers!(sp.dist)
             a

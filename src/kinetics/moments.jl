@@ -20,8 +20,8 @@ end
 end
 
 # Moments Σ_v f w(v) Δv for weight vectors w as one matrix product of f, viewed as (x points) × (v points), with the
-# weights (v points) × (moments): no temporary the size of f (`sum(f .* v; dims)` made one per moment, 28 GiB per
-# component for the case's ion f at N_z = 16). Equal to the broadcast sums to round-off (summation order).
+# weights (v points) × (moments): no temporary the size of f (`sum(f .* v; dims)` made one per moment). Equal to the
+# broadcast sums to round-off (summation order).
 _v_weight(v::AbstractVector, d, sv) =
     vec(reshape(v, ntuple(k -> k == d ? length(v) : 1, length(sv))) .* ones(eltype(v), sv))
 
@@ -36,7 +36,7 @@ function _current_arrays(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    _, dv, _ = _moment_setup(f, grid)
+    dv = _moment_setup(f, grid)[2]
     sv = size(f.data)[(NX+1):end]
     W = reduce(hcat, [_v_weight(collect(DT, grid.vaxes[a]), a, sv) for a = 1:NV])
     return Tuple(_v_moments(f.data, NX, W, dv))
@@ -46,29 +46,32 @@ function compute_current(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    return VectorField([copy(J) for J in _current_arrays(f, grid)])
+    return VectorField(collect(_current_arrays(f, grid)))
 end
 
 function compute_current(sp::DistSpecies, grid::CartGrid, phase::Real)
     f = sp.dist
+    DT = eltype(f.data)
     J = compute_current(f, grid)
     NV = length(J)
     1 <= NV <= 3 || error("This function expects 1 <= NV <= 3.")
     phi = -electric_acceleration_scale(sp) * phase
     Rot = R(grid.Bdir, phi)
     # Component-wise on the arrays (a host matrix times a VectorField indexes the device arrays by scalar).
-    return VectorField([sum(Rot[a, b] .* J[b].data for b = 1:NV) for a = 1:NV])
+    return VectorField([sum(DT(Rot[a, b]) .* J[b].data for b = 1:NV) for a = 1:NV])
 end
 
 function _momentum_tensor_arrays(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    _, dv, _ = _moment_setup(f, grid)
+    dv = _moment_setup(f, grid)[2]
     sv = size(f.data)[(NX+1):end]
     w = [_v_weight(collect(DT, grid.vaxes[a]), a, sv) for a = 1:NV]
-    m = _v_moments(f.data, NX, reduce(hcat, [w[a] .* w[b] for a = 1:NV for b = 1:NV]), dv)
-    return [m[(a-1)*NV+b] for a = 1:NV, b = 1:NV]
+    pairs = [(a, b) for a = 1:NV for b = a:NV]                 # the tensor is symmetric
+    m = _v_moments(f.data, NX, reduce(hcat, [w[a] .* w[b] for (a, b) in pairs]), dv)
+    index = Dict(pairs .=> eachindex(pairs))
+    return [a <= b ? m[index[(a, b)]] : copy(m[index[(b, a)]]) for a = 1:NV, b = 1:NV]
 end
 
 function compute_momentum_tensor(
@@ -80,12 +83,17 @@ end
 
 function compute_momentum_tensor(sp::DistSpecies, grid::CartGrid, phase::Real)
     f = sp.dist
+    DT = eltype(f.data)
     Pi = compute_momentum_tensor(f, grid)
     NV = size(Pi, 1)
     1 <= NV <= 3 || error("This function expects 1 <= NV <= 3.")
     phi = -electric_acceleration_scale(sp) * phase
-    Rot = R(grid.Bdir, phi)[1:NV, 1:NV]
-    return Rot * Pi * Rot'
+    Rot = R(grid.Bdir, phi)
+    # Rot Pi Rotᵀ component-wise on the arrays (host matrices times fields index device arrays by scalar).
+    return MatrixField([
+        sum(DT(Rot[a, c] * Rot[b, d]) .* Pi[c, d].data for c = 1:NV, d = 1:NV) for
+        a = 1:NV, b = 1:NV
+    ])
 end
 
 function compute_density(f::DistributionGrid, grid::PolarGrid)

@@ -1,7 +1,17 @@
-# The table-based phase multiply of the Fourier sweeps (`_multiply_phase!`) equals the per-element kernel
-# (`_multiply_phase_reference!`) for every x and v axis, with a rotation (phase ≠ 0) and an electric field that varies
+# The table-based phase multiply of the Fourier sweeps (`_phase_table`, `_apply_phase!`) equals the per-element kernel
+# (`spectral_multiply_kernel!` with `ctx(i)`) for every x and v axis, with a rotation (phase ≠ 0) and an electric field that varies
 # in x. Runs on the active backend (the CPU in the suite; `use_cuda!()`/`use_amdgpu!()` before including it on a GPU).
 using Test
+
+table_multiply(buf, ctx) = bslLD._apply_phase!(buf, bslLD._phase_table(ctx), ctx)
+reference_multiply(buf, ctx) = (
+    bslLD.spectral_multiply_kernel!(bslLD.get_backend(buf))(
+        buf,
+        ctx;
+        ndrange = length(buf),
+    );
+    buf
+)
 
 @testset "Fourier sweep: phase table = per-element multiply" begin
     for (lo, hi, N, nx) in (
@@ -36,8 +46,8 @@ using Test
             ("v", [bslLD._v_context(sp, grid, t, E, d, plan) for d = 1:3]),
         )
             for (d, ctx) in enumerate(ctxs)
-                a = bslLD._multiply_phase!(copy(buf0), ctx)
-                b = bslLD._multiply_phase_reference!(copy(buf0), ctx)
+                a = table_multiply(copy(buf0), ctx)
+                b = reference_multiply(copy(buf0), ctx)
                 @test maximum(abs, Array(a) .- Array(b)) < 1e-13
             end
         end

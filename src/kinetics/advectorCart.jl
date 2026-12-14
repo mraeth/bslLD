@@ -99,7 +99,7 @@ end
 # --- AdvectionPlan: cached data and lazily allocated buffers for advection ---
 #
 # `buffers` holds everything allocated on first use: the FFT work buffer and plans (only
-# `Fourier()`), the real work buffer (only Lagrange sweeps that cannot run in place), the
+# `Fourier`), the real work buffer (only Lagrange sweeps that cannot run in place), the
 # shift/weight tables and the mirror halos. A Lagrange run with the tiled sweep therefore
 # holds no copy of f, and `release_advection_buffers!` frees all of it.
 
@@ -134,18 +134,6 @@ end
 # Buffer `key` of `plan`, created by `make()` on first use.
 _buffer!(make, plan::AdvectionPlan, key) =
     lock(() -> get!(make, plan.buffers, key), _plan_cache_lock)
-
-# Complex work buffer of the Fourier sweeps (the size of f), shared by every axis and by the fused free streaming
-# (advectorFused.jl, which uses its leading part).
-_ff_buffer(plan::AdvectionPlan, f::DistributionGrid{DT}) where {DT} =
-    _buffer!(() -> similar(f.data, Complex{DT}), plan, :ffbuf)
-
-# In-place FFT plans along axis `axis` of the work buffer, built on first use of that axis: axes that never sweep
-# (e.g. the x axes under the fused free streaming) get no plan and no permuted-copy buffer. `shared`: one permuted-copy
-# buffer for all axes that need it.
-_axis_plans!(plan::AdvectionPlan, f, axis) = _buffer!(plan, (:fft, axis)) do
-    _fft_plans!(_ff_buffer(plan, f), axis, _buffer!(() -> Ref{Any}(nothing), plan, :shared))
-end
 
 # In-place FFT along axis `perm[1]` through a permuted copy with that axis first. For FFT backends that cannot
 # batch over dimensions on both sides of the transformed one (AMDGPU's rocFFT: "batching dims must be sequential").
@@ -184,6 +172,7 @@ function _fft_plans!(buf, d, shared = Ref{Any}(nothing))
         (plan_fft!(buf, d), plan_bfft!(buf, d))
     catch err
         err isa ArgumentError || rethrow()
+        @debug "no direct FFT plan along axis $d; using the permuted copy" err
         nothing
     end
     return direct === nothing ? _permuted_plans(buf, d, shared) : direct
@@ -223,64 +212,68 @@ end
 
 # Phase factors of one Fourier sweep from a table. The v-shift phase depends on (x, k_v) only and the x-shift phase on
 # (k_x, v) only, so the table has prod(sizes_x) × n or n × prod(sizes_v) entries and the multiply is a broadcast over
-# the array reshaped to (…, n, …): no index arithmetic, rotation or cis per element (the per-element kernel,
-# `spectral_multiply_kernel!` with `ctx(i)`, was bound by FP64 and Int64-division throughput on the H100). The table
-# entries are computed by the same expressions as `compute_v_multiplier`/`compute_x_multiplier`, in the same order;
-# the rotation entries are those of the context (`ctx.rot`).
-function _multiply_phase!(buf, ctx::VShiftContext; scale = 1)
-    d, sv = ctx.dir, ctx.sizes_v
-    n, nx = sv[d], prod(ctx.sizes_x)
-    sb, NX = size(buf), length(ctx.sizes_x)          # buf: f or a chunk of it along another v axis (`_advect!`)
-    pre, post = prod(sb[(NX+1):(NX+d-1)]; init = 1), prod(sb[(NX+d+1):end]; init = 1)
-    s = fill!(similar(ctx.k, nx), zero(eltype(ctx.k)))     # Δv(x), as `_v_displacement`
+# the array reshaped to (…, n, …): no index arithmetic, rotation or cis per element. The table entries are those of
+# `compute_v_multiplier`/`compute_x_multiplier` (with the rotation entries `ctx.rot`), times `scale` (the 1/n of the
+# unnormalised inverse FFT). It is the same for every chunk of a sweep, so it is built once (`_phase_table`) and
+# applied per chunk (`_apply_phase!`).
+function _phase_table(ctx::VShiftContext; scale = 1)
+    d, n = ctx.dir, ctx.sizes_v[ctx.dir]
+    s = fill!(similar(ctx.k, prod(ctx.sizes_x)), zero(eltype(ctx.k)))     # Δv(x), as `_v_displacement`
     for dv = 1:length(ctx.e_components)
         s .+= vec(ctx.e_components[dv]) .* ctx.rot[dv]
     end
     T = cis.(-ctx.dt .* reshape(ctx.k, 1, n) .* ctx.electric_scale .* s)
-    isone(scale) || (T .*= scale)
+    return isone(scale) ? T : T .* scale
+end
+
+function _phase_table(ctx::XShiftContext; scale = 1)
+    sv = ctx.sizes_v
+    xd = fill!(similar(ctx.k, sv), zero(eltype(ctx.k)))     # x displacement per v node, as `_x_displacement`
+    for dv = 1:length(sv)
+        xd .+=
+            reshape(ctx.vaxes[dv], ntuple(i -> i == dv ? sv[dv] : 1, length(sv))) .*
+            ctx.rot[dv]
+    end
+    T = cis.(-ctx.dt .* ctx.k .* ctx.vth .* reshape(xd, 1, :))
+    return isone(scale) ? T : T .* scale
+end
+
+# `buf` is f or a chunk of it along another axis of the same kind (`_advect!`).
+function _apply_phase!(buf, T, ctx::VShiftContext)
+    d, sb, NX = ctx.dir, size(buf), length(ctx.sizes_x)
+    n, nx = ctx.sizes_v[d], prod(ctx.sizes_x)
+    pre, post = prod(sb[(NX+1):(NX+d-1)]; init = 1), prod(sb[(NX+d+1):end]; init = 1)
     reshape(buf, nx, pre, n, post) .*= reshape(T, nx, 1, n, 1)
     return buf
 end
 
-function _multiply_phase!(buf, ctx::XShiftContext; scale = 1)
-    d, sx, sv = ctx.dir, ctx.sizes_x, ctx.sizes_v
-    n, nv, NV = sx[d], prod(sv), length(sv)
-    sb, NX = size(buf), length(sx)                   # buf: f or a chunk of it along another x axis (`_advect!`)
+function _apply_phase!(buf, T, ctx::XShiftContext)
+    d, sb, NX = ctx.dir, size(buf), length(ctx.sizes_x)
+    n, nv = ctx.sizes_x[d], prod(ctx.sizes_v)
     pre, post = prod(sb[1:(d-1)]; init = 1), prod(sb[(d+1):NX]; init = 1)
-    xd = fill!(similar(ctx.k, sv), zero(eltype(ctx.k)))   # x displacement per v node, as `_x_displacement`
-    for dv = 1:NV
-        xd .+= reshape(ctx.vaxes[dv], ntuple(i -> i == dv ? sv[dv] : 1, NV)) .* ctx.rot[dv]
-    end
-    T = cis.(-ctx.dt .* ctx.k .* ctx.vth .* reshape(xd, 1, nv))
-    isone(scale) || (T .*= scale)
     reshape(buf, pre, n, post, nv) .*= reshape(T, 1, n, 1, nv)
     return buf
-end
-
-# The per-element kernel (PlasmaCore's `spectral_multiply_kernel!` with `ctx(i)`), kept as the reference for tests.
-_multiply_phase_reference!(buf, ctx) =
-    (spectral_multiply_kernel!(get_backend(buf))(buf, ctx; ndrange = length(buf)); buf)
-
-# The copies run as linear broadcasts (`vec`): the 6D Cartesian broadcast spends its time on index arithmetic.
-function _apply_phase_shift!(f, ff_buf, fwd_plan, inv_plan, kernel!, ctx, exec)
-    vec(ff_buf) .= vec(f.data)
-    fwd_plan * ff_buf
-    kernel!(ff_buf, ctx; ndrange = length(ff_buf))
-    KernelAbstractions.synchronize(exec)
-    inv_plan * ff_buf
-    vec(f.data) .= real.(vec(ff_buf))
-    return nothing
 end
 
 # --- Interpolation methods ------------------------------------------------
 
 """
-    Fourier()
+    Fourier(; chunks = 1)
 
 Spectral shift. Exact for periodic data (`|g| == 1` at every wavenumber), and
 the default for every direction.
+
+A sweep transforms all of f at once (`chunks = 1`, with a complex work buffer the size of f) or in at most `chunks`
+chunks along another axis of the same kind (another v axis for a v sweep, another x axis for an x sweep), with a work
+buffer of one chunk. The result is the same to round-off; chunking saves memory (two copies of f at 8 chunks) and costs
+some speed on small arrays. A sweep with no other axis of its kind is not chunked.
 """
-struct Fourier end
+struct Fourier
+    chunks::Int
+end
+Fourier(; chunks::Int = 1) =
+    chunks >= 1 ? Fourier(chunks) :
+    throw(ArgumentError("Fourier: chunks = $chunks must be at least 1"))
 
 """
     Lagrange(W)  ==  Lagrange{W}()
@@ -979,105 +972,92 @@ end
 
 # --- Advection over a set of directions ----------------------------------
 
-# --- Fourier sweeps in chunks -----------------------------------------------------------------------------------------
-# The phase table of a sweep along a v axis depends on (x, k_v) only, and that of a sweep along an x axis on (k_x, v) only
-# (`_multiply_phase!`). A sweep along a v axis can therefore run on chunks of f along another v axis (and an x sweep on
-# chunks along another x axis) with the whole table: each chunk is copied into a complex buffer, transformed, multiplied
-# and transformed back. The same 1D transforms as on all of f, so the result equals the unchunked sweep to round-off, and
-# the complex work buffer (and the cuFFT work areas) is the size of a chunk, not of f: 2 copies of f less at 8 chunks
-# (the case's ion v kick: 28 GiB at N_z = 8). The number of chunks is the keyword `chunks` of `advectX!`/`advectV!` (default 8;
-# `1`, or no other axis of the same kind: all of f at once, with a work buffer the size of f).
+# --- Fourier sweeps --------------------------------------------------------------------------------------------------
+# A sweep along an axis runs on chunks of f along another axis of the same kind (`_sweep_chunking`): each chunk is
+# copied into a complex buffer, transformed, multiplied with the phase table and transformed back. The 1D transforms are
+# the same as on all of f. The chunks of an axis have one shape: the last window overlaps the previous one and writes back
+# only its new slices (the sweep is pointwise along the chunk axis), so there is one plan per axis. Unchunked, the single
+# chunk is all of f.
 
-# (chunk axis, chunk length) of a sweep along array axis `axis` of an array of size `sz` with NX x axes, or nothing.
+# (chunk axis, chunk length) of a sweep along array axis `axis` of an array of size `sz` with NX x axes; unchunked: the last
+# axis at full length (which may be `axis` itself, as then the one chunk is all of f).
 function _sweep_chunking(sz, NX, axis, nchunks)
-    nchunks <= 1 && return nothing
     grp = axis <= NX ? (1:NX) : ((NX+1):length(sz))
-    i = findlast(d -> d != axis && sz[d] > 1, grp)
-    i === nothing && return nothing
+    i = nchunks > 1 ? findlast(d -> d != axis && sz[d] > 1, grp) : nothing
+    i === nothing && return (length(sz), sz[end])
     c = grp[i]
     return (c, cld(sz[c], min(nchunks, sz[c])))
 end
 
-# Complex chunk buffer (a flat vector, large enough for the chunks of every axis) and an array of shape `s` on its
-# leading part: on the CPU an unsafe wrap (the buffer stays referenced from the plan), on a GPU a contiguous view is
-# already a device array.
-function _ff_chunk_buffer(
+# Complex chunk array and in-place FFT plans along `axis` for chunks of length `cm` along axis `c`. The memory is one flat
+# buffer, large enough for the chunks of every axis, and an array of the chunk's shape on its leading part. Plans and
+# buffers of other chunk counts are dropped (they would stay allocated until `release_advection_buffers!`).
+function _sweep_plans!(
     plan::AdvectionPlan,
     f::DistributionGrid{DT,NX},
+    axis,
+    c,
+    cm,
     nchunks,
 ) where {DT,NX}
-    _buffer!(plan, (:ffchunk, nchunks)) do
-        sz = size(f.data)
-        L = maximum(1:length(sz); init = 0) do axis
-            ch = _sweep_chunking(sz, NX, axis, nchunks)
-            ch === nothing ? 0 : prod(sz) ÷ sz[ch[1]] * ch[2]
+    sz = size(f.data)
+    s = ntuple(d -> d == c ? cm : sz[d], length(sz))
+    lock(_plan_cache_lock) do
+        for k in collect(keys(plan.buffers))
+            k isa Tuple &&
+                k[1] in (:sweepbuf, :sweepplans, :sweepperm) &&
+                k[2] != nchunks &&
+                delete!(plan.buffers, k)
         end
-        similar(f.data, Complex{DT}, L)
     end
-end
-_buffer_prefix(buf::Array, s) = unsafe_wrap(Array, pointer(buf), s)
-_buffer_prefix(buf, s) = reshape(view(buf, 1:prod(s)), s)
-
-# The chunk array of `len` slices along axis c and its FFT plans along `axis` (cached per chunk count, axis and length: the
-# last chunk can be shorter). The permuted-copy buffer (fallback plans) is shared by the chunks of the same size.
-function _chunk_plans!(plan::AdvectionPlan, f, axis, c, len, nchunks)
-    _buffer!(plan, (:fftchunk, nchunks, axis, len)) do
-        s = ntuple(d -> d == c ? len : size(f.data, d), ndims(f.data))
-        arr = _buffer_prefix(_ff_chunk_buffer(plan, f, nchunks), s)
+    flat = _buffer!(plan, (:sweepbuf, nchunks)) do
+        chunkings = (_sweep_chunking(sz, NX, a, nchunks) for a in eachindex(sz))
+        similar(
+            f.data,
+            Complex{DT},
+            maximum(prod(sz) ÷ sz[cc] * cmm for (cc, cmm) in chunkings),
+        )
+    end
+    _buffer!(plan, (:sweepplans, nchunks, axis)) do
+        arr = reshape(view(flat, 1:prod(s)), s)
         (
             arr,
             _fft_plans!(
                 arr,
                 axis,
-                _buffer!(() -> Ref{Any}(nothing), plan, (:sharedchunk, nchunks, prod(s))),
+                _buffer!(() -> Ref{Any}(nothing), plan, (:sweepperm, nchunks, prod(s))),
             ),
         )
     end
 end
 
-function _apply_phase_shift_chunked!(f, plan, ctx, axis, (c, cm), nchunks)
-    sz = size(f.data)
-    m = sz[c]
-    f3 = reshape(f.data, prod(sz[1:(c-1)]; init = 1), m, prod(sz[(c+1):end]; init = 1))
-    for a = 1:cm:m
-        len = min(cm, m - a + 1)
-        buf, (fwd, inv) = _chunk_plans!(plan, f, axis, c, len, nchunks)
-        b3 = reshape(buf, size(f3, 1), len, size(f3, 3))
-        b3 .= view(f3, :, a:(a+len-1), :)
-        fwd * buf
-        _multiply_phase!(buf, ctx; scale = 1 / sz[axis])     # 1/n of the bfft
-        inv * buf
-        view(f3, :, a:(a+len-1), :) .= real.(b3)
-    end
-    return nothing
-end
-
 # `contexts` and `axes` (array dimension of each context) run in sequence.
-function _advect!(f, plan, ::Fourier, ::Periodic, contexts, axes; chunks::Int = 8)
-    exec = plan.backend
-    nchunks = chunks
+function _advect!(f, plan, m::Fourier, ::Periodic, contexts, axes)
+    sz = size(f.data)
     for (ctx, axis) in zip(contexts, axes)
-        ch = _sweep_chunking(size(f.data), length(ctx.sizes_x), axis, nchunks)
-        if ch !== nothing
-            _apply_phase_shift_chunked!(f, plan, ctx, axis, ch, nchunks)
-            continue
-        end
-        ff_buf = _ff_buffer(plan, f)
-        fwd, inv = _axis_plans!(plan, f, axis)
-        _apply_phase_shift!(
-            f,
-            ff_buf,
-            fwd,
-            inv,
-            (buf, c; ndrange) -> _multiply_phase!(buf, c; scale = 1 / size(buf, axis)),   # 1/n of the bfft
-            ctx,
-            exec,
+        c, cm = _sweep_chunking(sz, length(ctx.sizes_x), axis, m.chunks)
+        buf, (fwd, inv) = _sweep_plans!(plan, f, axis, c, cm, m.chunks)
+        T = _phase_table(ctx; scale = 1 / sz[axis])
+        f3 = reshape(
+            f.data,
+            prod(sz[1:(c-1)]; init = 1),
+            sz[c],
+            prod(sz[(c+1):end]; init = 1),
         )
+        b3 = reshape(buf, size(f3, 1), cm, size(f3, 3))
+        for a = 1:cm:sz[c]
+            w = min(a, sz[c] - cm + 1)                  # window start; the last window overlaps the previous one
+            b3 .= view(f3, :, w:(w+cm-1), :)
+            fwd * buf
+            _apply_phase!(buf, T, ctx)
+            inv * buf
+            view(f3, :, a:(w+cm-1), :) .= real.(view(b3, :, (a-w+1):cm, :))
+        end
     end
     return nothing
 end
 
-_advect!(f, plan, ::Fourier, bc, contexts, axes; chunks::Int = 8) = throw(
+_advect!(f, plan, ::Fourier, bc, contexts, axes) = throw(
     ArgumentError("$(typeof(bc)) boundaries need a Lagrange method; Fourier is periodic"),
 )
 
@@ -1136,8 +1116,7 @@ function _advect_x!(
     dirs,
     method,
     boundary,
-    vdirs = _default_vdirs(grid);
-    chunks::Int = 8,
+    vdirs = _default_vdirs(grid),
 )
     NX = length(grid.xaxes)
     all(in(1:NX), dirs) || throw(ArgumentError("advectX! direction $dirs out of 1:$NX"))
@@ -1147,7 +1126,7 @@ function _advect_x!(
     end
     plan = _get_plan(sp.dist, grid)
     contexts = (_x_context(sp, grid, simTime, dir, plan, vdirs) for dir in dirs)
-    _advect!(sp.dist, plan, method, boundary, contexts, dirs; chunks)
+    _advect!(sp.dist, plan, method, boundary, contexts, dirs)
     return nothing
 end
 
@@ -1159,8 +1138,7 @@ function _advect_v!(
     dirs,
     method,
     boundary,
-    vdirs = _default_vdirs(grid);
-    chunks::Int = 8,
+    vdirs = _default_vdirs(grid),
 )
     NV = length(grid.vaxes)
     all(in(1:NV), dirs) || throw(ArgumentError("advectV! direction $dirs out of 1:$NV"))
@@ -1169,7 +1147,7 @@ function _advect_v!(
         throw(ArgumentError("mirror boundaries apply to spatial axes only, as in bsl6d"))
     plan = _get_plan(sp.dist, grid)
     contexts = (_v_context(sp, grid, simTime, e, dir, plan, vdirs) for dir in dirs)
-    _advect!(sp.dist, plan, method, boundary, contexts, length(grid.xaxes) .+ dirs; chunks)
+    _advect!(sp.dist, plan, method, boundary, contexts, length(grid.xaxes) .+ dirs)
     return nothing
 end
 
@@ -1180,8 +1158,7 @@ advectX!(
     method = Fourier(),
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-    chunks::Int = 8,
-) = _advect_x!(sp, grid, simTime, 1:length(grid.xaxes), method, boundary, vdirs; chunks)
+) = _advect_x!(sp, grid, simTime, 1:length(grid.xaxes), method, boundary, vdirs)
 
 advectX!(
     sp::DistSpecies,
@@ -1191,8 +1168,7 @@ advectX!(
     method = Fourier(),
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-    chunks::Int = 8,
-) = _advect_x!(sp, grid, simTime, dir:dir, method, boundary, vdirs; chunks)
+) = _advect_x!(sp, grid, simTime, dir:dir, method, boundary, vdirs)
 
 advectV!(
     sp::DistSpecies,
@@ -1202,8 +1178,7 @@ advectV!(
     method = Fourier(),
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-    chunks::Int = 8,
-) = _advect_v!(sp, grid, simTime, e, 1:length(grid.vaxes), method, boundary, vdirs; chunks)
+) = _advect_v!(sp, grid, simTime, e, 1:length(grid.vaxes), method, boundary, vdirs)
 
 advectV!(
     sp::DistSpecies,
@@ -1214,5 +1189,4 @@ advectV!(
     method = Fourier(),
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-    chunks::Int = 8,
-) = _advect_v!(sp, grid, simTime, e, dir:dir, method, boundary, vdirs; chunks)
+) = _advect_v!(sp, grid, simTime, e, dir:dir, method, boundary, vdirs)

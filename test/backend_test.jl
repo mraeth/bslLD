@@ -1,4 +1,4 @@
-# Device results of the kinetic engine (Fourier sweeps in chunks, fused free streaming, padded E×B push, moments) equal the
+# Device results of the kinetic engine (Fourier sweeps in chunks, padded E×B push, moments) equal the
 # CPU results to round-off, on the backend named by BSLLD_BACKEND (cpu, amdgpu, cuda; default cpu). The CPU reference and
 # the device run share one process, so the workspace caches (keyed by shape and eltype, not by array type) are emptied
 # between them.
@@ -44,7 +44,6 @@ end
 
 _host(a) = Array(a)
 
-_host(a) = Array(a)
 _reldiff(a, b) = norm(a .- b) / max(norm(b), floatmin())
 
 # A 3x3v kinetic species with smooth f, and a field E and potential φ with structure in x, y.
@@ -88,24 +87,17 @@ function _backend_cases()
     for nc in (1, 8)
         sp, grid, E, _ = _backend_kinetic_setup()
         f0 = _host(sp.dist.data)
-        bslLD.advectV!(sp, grid, t, E; chunks = nc)
-        bslLD.advectX!(sp, grid, t; chunks = nc)
+        bslLD.advectV!(sp, grid, t, E; method = bslLD.Fourier(chunks = nc))
+        bslLD.advectX!(sp, grid, t; method = bslLD.Fourier(chunks = nc))
         out["sweeps chunks=$nc Δf"] = _host(sp.dist.data) .- f0
     end
-    # Fused free streaming of one shift and of a merged pair with the density between them.
-    sp, grid, _, _ = _backend_kinetic_setup()
-    f0 = _host(sp.dist.data)
-    t2 = bslLD.SimulationTime(0.05, 0.05)
-    t2.phase = 0.75
-    n = bslLD._fused_advect_x!(sp, grid, (t, t2); density_after = 1)
-    out["fused pair Δf"] = _host(sp.dist.data) .- f0
-    out["fused pair density"] = _host(n)
     # E×B RK4 push, collocation and padded (in batches).
-    for (dealias, batches) in ((false, 8), (:pad, 1), (:pad, 4))
+    for dealias in
+        (bslLD.Collocation(), bslLD.Padded(batches = 1), bslLD.Padded(batches = 4))
         sp, grid, _, φ = _backend_kinetic_setup()
         f0 = _host(sp.dist.data)
-        bslLD.exb_rk4!(sp.dist, φ, grid, 0.5; dealias, batches)
-        out["exb_rk4 dealias=$dealias batches=$batches Δf"] = _host(sp.dist.data) .- f0
+        bslLD.exb_rk4!(sp.dist, φ, grid, 0.5; dealias)
+        out["exb_rk4 $dealias Δf"] = _host(sp.dist.data) .- f0
     end
     # Moments.
     sp, grid, _, _ = _backend_kinetic_setup()
