@@ -12,5 +12,10 @@ using bslLD
     include("solvers_test.jl")
     include("maxwell_test.jl")
     include("exb_bracket_test.jl")
+    include("exb_pad_test.jl")
+    include("phase_table_test.jl")
+    include("fused_free_test.jl")
+    include("memory_chunks_test.jl")
+    include("backend_test.jl")
     include("gpu_test.jl")
 end
