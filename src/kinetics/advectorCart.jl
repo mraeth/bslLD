@@ -24,35 +24,36 @@ backend_vector(values) = bslLD.backend_array(collect(values))
     (Tuple(length.(grid.xaxes)), Tuple(length.(grid.vaxes)))
 
 # `vdirs[d]` is the physical direction of velocity axis d (default d; a drift-kinetic 1V grid
-# has `vdirs = (Bdir,)`).
-struct XShiftContext{GT,KT,VAT,SXT,SVT,PT,VTT,EST,FT,VDT}
+# has `vdirs = (Bdir,)`). `rot[d]` is the entry of the gyro-phase rotation that couples the shifted direction to velocity
+# axis d; it depends only on the phase, the direction and `vdirs`, so it is computed once per context (`_x_rotation`, `_v_rotation`).
+struct XShiftContext{GT,KT,VAT,SXT,SVT,PT,VTT,EST,FT,VDT,RT}
     grid::GT
     k::KT
     vaxes::VAT
     sizes_x::SXT
     sizes_v::SVT
     dir::Int
-    phi::PT
     dt::PT
     delta::PT
     vth::VTT
     electric_scale::EST
     vflip::FT  # which velocity components a mirror on this axis reverses
     vdirs::VDT
+    rot::RT
 end
 
-struct VShiftContext{GT,ET,KT,SXT,SVT,PT,EST,VDT}
+struct VShiftContext{GT,ET,KT,SXT,SVT,PT,EST,VDT,RT}
     grid::GT
     e_components::ET
     k::KT
     sizes_x::SXT
     sizes_v::SVT
     dir::Int
-    phi::PT
     dt::PT
     delta::PT
     electric_scale::EST
     vdirs::VDT
+    rot::RT
 end
 
 Adapt.@adapt_structure XShiftContext
@@ -69,9 +70,8 @@ end
 # Departure-point characteristics, shared by the Fourier and Lagrange paths.
 @inline function _x_displacement(ctx::XShiftContext, ivs)
     xdisp = zero(eltype(ctx.k))
-    rotation = R(ctx.grid.Bdir, -ctx.electric_scale*ctx.phi)
     for dv = 1:length(ivs)
-        xdisp += ctx.vaxes[dv][ivs[dv]] * rotation[ctx.dir, ctx.vdirs[dv]]
+        xdisp += ctx.vaxes[dv][ivs[dv]] * ctx.rot[dv]
     end
     return xdisp
 end
@@ -83,10 +83,8 @@ end
 
 @inline function _v_displacement(ctx::VShiftContext, ixs)
     delta_v = zero(eltype(ctx.k))
-    rotation = R(ctx.grid.Bdir, ctx.electric_scale*ctx.phi)
     for dv = 1:length(ctx.e_components)
-        delta_v +=
-            ctx.e_components[dv][ixs...] * rotation[ctx.vdirs[ctx.dir], ctx.vdirs[dv]]
+        delta_v += ctx.e_components[dv][ixs...] * ctx.rot[dv]
     end
     return delta_v
 end
@@ -831,6 +829,17 @@ function _check_vdirs(grid::CartGrid, vdirs)
     return vdirs
 end
 
+# Rotation entries of the contexts: x couples to velocity axis d through R(Bdir, -scale ψ)[dir, vdirs[d]], the kick through
+# R(Bdir, scale ψ)[vdirs[dir], vdirs[d]].
+_x_rotation(grid::CartGrid, dir, vdirs, angle, ::Type{DT}) where {DT} = (
+    rotation = R(grid.Bdir, -angle);
+    ntuple(d -> DT(rotation[dir, vdirs[d]]), length(vdirs))
+)
+_v_rotation(grid::CartGrid, dir, vdirs, angle, ::Type{DT}) where {DT} = (
+    rotation = R(grid.Bdir, angle);
+    ntuple(d -> DT(rotation[vdirs[dir], vdirs[d]]), length(vdirs))
+)
+
 function _x_context(
     sp::DistSpecies,
     grid::CartGrid,
@@ -849,13 +858,13 @@ function _x_context(
         sizes_x,
         sizes_v,
         dir,
-        DT(simTime.phase),
         DT(_effective_dt(simTime)),
         DT(grid.delta[dir]),
         DT(thermal_velocity(sp)),
         DT(electric_acceleration_scale(sp)),
         _mirror_flip(grid.Bdir, dir, Val(NV), vdirs),
         vdirs,
+        _x_rotation(grid, dir, vdirs, electric_acceleration_scale(sp) * simTime.phase, DT),
     )
 end
 
@@ -878,11 +887,11 @@ function _v_context(
         sizes_x,
         sizes_v,
         dir,
-        DT(simTime.phase),
         DT(_effective_dt(simTime)),
         DT(grid.delta[NX+dir]),
         DT(electric_acceleration_scale(sp)),
         vdirs,
+        _v_rotation(grid, dir, vdirs, electric_acceleration_scale(sp) * simTime.phase, DT),
     )
 end
 

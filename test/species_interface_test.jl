@@ -1,6 +1,11 @@
 using Test
 using bslLD
 
+# a model with a field named like one of the species' own fields
+struct ShadowModel <: bslLD.AbstractModel
+    q::Float64
+end
+
 @testset "Species and the model interface (kinetic)" begin
     bslLD.set_execution_space!(exec = bslLD.backend())
     Nx, Nv, vm, L = 8, 32, 7.0, 2pi
@@ -31,6 +36,8 @@ using bslLD
         @test_throws ArgumentError bslLD.Species(0.0, 1.0, sp.dist)
         @test_throws ArgumentError bslLD.Species(-1, 1, sp.dist)
         @test bslLD.thermal_velocity(sp) == 1 / sqrt(4.0)
+        # a model with a field named like one of the species' own fields would be shadowed: refused at construction
+        @test_throws ArgumentError bslLD.Species(1.0, 1.0, ShadowModel(2.0))
         @test bslLD.response_class(sp) isa bslLD.Magnetised && !bslLD.is_drift(sp)
     end
 

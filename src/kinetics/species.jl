@@ -23,6 +23,12 @@ struct Species{PDT<:AbstractFloat,M<:AbstractModel}
     model::M
     function Species{PDT,M}(m, q, model) where {PDT<:AbstractFloat,M<:AbstractModel}
         m > 0 || throw(ArgumentError("species mass m must be positive"))
+        clash = filter(in((:m, :q, :model)), collect(fieldnames(M)))
+        isempty(clash) || throw(
+            ArgumentError(
+                "model $M has fields $clash, which the species' own m, q, model would shadow",
+            ),
+        )
         return new{PDT,M}(m, q, model)
     end
 end
