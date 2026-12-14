@@ -224,7 +224,10 @@ bslLD/
 │   │   ├── indexing.jl                # multi-dim index helpers
 │   │   └── fields.jl                  # ScalarField, VectorField, MatrixField
 │   ├── kinetics/
-│   │   ├── distribution.jl            # DistributionGrid, compute_density/current/Pi
+│   │   ├── initialization.jl          # Distribution(...) initial conditions
+│   │   ├── moments.jl                 # compute_density/current/momentum tensor, moments_at
+│   │   ├── moment_response.jl         # moment responses of a distribution
+│   │   ├── exbBracketCart.jl          # E×B bracket (Cartesian)
 │   │   ├── interpolation.jl           # arbitrary-order Lagrange weights (uniform grid)
 │   │   ├── species.jl                 # Species (mass, charge, model), Kinetic, FirstHalf/SecondHalf
 │   │   ├── species_push.jl            # push_free!, push_field! of a kinetic species

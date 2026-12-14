@@ -8,4 +8,4 @@ struct Magnetised <: ResponseClass end
 struct Drift <: ResponseClass end
 response_class(::Kinetic) = Magnetised()
 response_class(sp::Species) = response_class(getfield(sp, :model))
-is_drift(sp) = response_class(sp) isa Drift
+is_drift(sp::Species) = response_class(sp) isa Drift

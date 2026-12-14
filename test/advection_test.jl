@@ -240,7 +240,6 @@ end
         e = bslLD.VectorField([
             bslLD.ScalarField([0.1cos(x + d) for x in g.xaxes[1]]) for d = 1:3
         ])
-        eswap = bslLD.VectorField([e[1], e[2], e[3]])
         t = bslLD.SimulationTime(0.3, 0.3)
         t.phase = 0.8
         t.fraction_dt = 0.5

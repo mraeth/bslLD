@@ -3,7 +3,8 @@
 #   push_free!(sp, grid, dt, half; phase, B)  field-free half step, `FirstHalf()` before / `SecondHalf()` after the kick
 #   push_field!(sp, E, grid, dt; phase)       kick by the field E over dt
 # Velocities are in units of the species thermal speed 1/√m. The gyration is in the rotating frame:
-# the phase points ¼, ½, ¾, 1 of a step (`phase` = gyro-phase at t^n) are those of the kinetic X–V–X midpoint step.
+# the gyro-phase (`phase` = value at t^n) is evaluated at the midpoints of the sub-steps of an X–V–X Strang step:
+# ¼ of the step for the first half step, ½ for the kick, ¾ for the second half step.
 # `B` is the magnetic field of the drift-kinetic models; the keyword is part of the interface and the kinetic model
 # ignores it (the field is the grid's `b0`). Cartesian grids only (the polar advectors have no gyro-phase argument).
 

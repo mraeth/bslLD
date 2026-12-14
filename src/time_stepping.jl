@@ -11,5 +11,5 @@
 save_state(sp::DistSpecies) = copy(sp.dist.data)
 restore_state!(sp::DistSpecies, s) = (sp.dist.data .= s; sp)
 
-phase_advance(sp, grid, dt) = zero(dt)
+phase_advance(sp::Species, grid, dt) = zero(dt)
 phase_advance(sp::KineticSpecies, grid, dt) = gyro_frequency(sp, grid) * dt

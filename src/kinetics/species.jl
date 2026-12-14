@@ -2,7 +2,8 @@
 # equations of motion and owns the whole state (a distribution, or the moments a fluid evolves).
 # Methods dispatch on the model parameter, e.g. `push_free!(sp::Species{<:Any,<:Kinetic}, ...)`.
 # Fields of the model are reachable from the species (`sp.dist`, ...); the names `m`, `q`, `model` belong to
-# the species, reach a model field of that name by `sp.model.m`. `sp.data` is `sp.dist.data` for distribution models.
+# the species, reach a model field of that name by `sp.model.m`. `sp.data` is `sp.dist.data` for distribution models;
+# every `DistributionModel` must therefore have a field `dist` (all `DistSpecies` methods use `sp.dist`).
 #
 # What a model provides for the explicit-species time steps, and where it is defined (kinetic model). Pushes and
 # moments dispatch on the species (they use its m, q); the model decides only through its type parameter:
