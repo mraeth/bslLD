@@ -16,5 +16,9 @@ using bslLD
     include("phase_table_test.jl")
     include("memory_chunks_test.jl")
     get(ENV, "BSLLD_BACKEND", "cpu") != "cpu" && include("backend_test.jl")   # device against CPU: a GPU run
+    include("fused_free_test.jl")
+    include("es_charge_form_test.jl")
+    include("es_moment_predictor_test.jl")
+    include("adiabatic_ions_test.jl")
     include("gpu_test.jl")
 end
