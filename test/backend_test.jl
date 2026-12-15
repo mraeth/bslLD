@@ -79,6 +79,59 @@ function _backend_kinetic_setup()
     return sp, grid, E, φ
 end
 
+# Two ES charge-form steps (kinetic ions by the moment predictor, FullDK electrons, GMRES stage solves with a reused
+# preconditioner, Anderson, merged free streaming): the potential and the ion f.
+function _backend_es_steps()
+    L, Nx, Ny, Nv, vm, μ = 40.0, 16, 8, 12, 6.0, 1 / 3670
+    grid = bslLD.Grid(
+        [0.0, 0.0, -vm, -vm, -vm],
+        [L, L, vm, vm, vm],
+        [Nx, Ny, Nv, Nv, Nv],
+        2,
+        1.0,
+        3,
+    )
+    x, y, v = collect(grid.xaxes[1]), collect(grid.xaxes[2]), collect(grid.vaxes[1])
+    M = exp.(-v .^ 2 ./ 2)
+    M ./= sum(M) * grid.delta[3]
+    f = [
+        exp(0.2 * sin(2π * (x[i] + v[b]) / L)) * M[a] * M[b] * M[c] for
+        i = 1:Nx, j = 1:Ny, a in eachindex(v), b in eachindex(v), c in eachindex(v)
+    ]
+    sf = bslLD.ScalarField(f)
+    ions =
+        bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf))
+    ni = bslLD.compute_density(ions.dist, grid).data
+    ne =
+        _host(ni) .*
+        [1 + 1e-3 * cos(2π * y[j] / L + 0.3) * sin(4π * x[i] / L) for i = 1:Nx, j = 1:Ny]
+    el = bslLD.Species(
+        bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, exb = :rk4, dealias = bslLD.Padded());
+        q = -1.0,
+        m = μ,
+    )
+    z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
+    sol = bslLD.FieldSolution(z3(), z3())
+    solver = bslLD.ESChargeForm(;
+        variable_coefficients = true,
+        ion_response = :moments,
+        precondition_every = 2,
+        anderson = 1,
+        merge_free = true,
+        moment_chunks = 3,
+    )
+    bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)
+    for _ = 1:2
+        bslLD.step_es_charge_form!((ions, el), sol, grid, solver, 0.25; damping_rate = 1.0)
+    end
+    bslLD.es_sync_free!((ions, el), grid, solver)
+    return Dict(
+        "es φ" => _host(sol.phi.data),
+        "es ion f" => _host(ions.dist.data),
+        "es electron F" => _host(el.dist.data),
+    )
+end
+
 function _backend_cases()
     out = Dict{String,Array{Float64}}()
     t = bslLD.SimulationTime(0.05, 0.05)
@@ -99,6 +152,13 @@ function _backend_cases()
         bslLD.exb_rk4!(sp.dist, φ, grid, 0.5; dealias)
         out["exb_rk4 $dealias Δf"] = _host(sp.dist.data) .- f0
     end
+    # Fused free streaming: a merged pair of shifts and the density after the first.
+    sp, grid, _, _ = _backend_kinetic_setup()
+    t1, t2 = bslLD._kinetic_time(sp, grid, 0.05, 0.7, 0.75, 0.5),
+    bslLD._kinetic_time(sp, grid, 0.05, 0.9, 0.25, 0.5)
+    n = bslLD._fused_advect_x!(sp, grid, (t1, t2); density_after = 1)
+    out["fused f"] = _host(sp.dist.data)
+    out["fused density"] = _host(n)
     # Moments.
     sp, grid, _, _ = _backend_kinetic_setup()
     out["density"] = _host(bslLD.compute_density(sp.dist, grid).data)
@@ -111,6 +171,7 @@ function _backend_cases()
     for a = 1:3
         out["moments_at J$a"] = _host(Jφ[a])
     end
+    merge!(out, _backend_es_steps())
     return out
 end
 
@@ -130,7 +191,7 @@ end
             d = _reldiff(dev[k], ref[k])
             @info "backend $_backend_name: $k" reldiff = d norm = norm(ref[k])
             @test norm(ref[k]) > 0
-            @test d < 1e-12
+            @test d < (startswith(k, "es ") ? 1e-8 : 1e-12)     # GMRES: summation order
         end
     else
         @info "backend $_backend_name not available: device comparison skipped"

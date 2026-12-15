@@ -2,6 +2,7 @@ module bslLD
 
 using AbstractFFTs, Adapt, FFTW, KernelAbstractions
 using Dierckx, Base.Threads, StaticArrays, ProgressMeter
+using Krylov, LinearOperators
 
 using PlasmaCore:
     # Backend infrastructure
@@ -111,6 +112,7 @@ using PlasmaCore:
 include("kinetics/interpolation.jl")
 include("kinetics/species.jl")
 include("kinetics/advectorCart.jl")
+include("kinetics/advectorFused.jl")
 include("kinetics/advectorPolar.jl")
 include("kinetics/initialization.jl")
 include("kinetics/moments.jl")
@@ -127,6 +129,9 @@ include("maxwell/species_coupling.jl")
 include("maxwell/cold_plasma.jl")
 include("kinetics/exbBracketCart.jl")
 include("sources.jl")
+include("maxwell/dk_full.jl")
+include("maxwell/es_charge_form.jl")
+include("maxwell/es_moment_predictor.jl")
 include("time_stepping.jl")
 
 end # module bslLD

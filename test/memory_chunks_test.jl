@@ -55,6 +55,32 @@ end
         end
     end
 
+    @testset "ion moment pass in blocks of x points = all at once" begin
+        grid = bslLD.Grid(
+            [0.0, 0.0, -4.0, -4.0, -4.0],
+            [20.0, 20.0, 4.0, 4.0, 4.0],
+            [10, 6, 9, 8, 7],
+            2,
+            1.0,
+            3,
+        )
+        dims = Tuple(length.((grid.xaxes..., grid.vaxes...)))
+        sf = bslLD.ScalarField(
+            bslLD.backend_array(reshape([1 + 0.3sin(0.37i) for i = 1:prod(dims)], dims)),
+        )
+        sp = bslLD.Species(
+            1.0,
+            1.0,
+            bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf),
+        )
+        mons = bslLD._ep_monomials(3)
+        ref = Array(bslLD._ep_moments_packed(sp, grid, 0.3, mons; chunks = 1))
+        for nc in (3, 8, 100)
+            out = Array(bslLD._ep_moments_packed(sp, grid, 0.3, mons; chunks = nc))
+            @test maximum(abs, out .- ref) < 1e-13 * maximum(abs, ref)
+        end
+    end
+
     @testset "permuted-copy FFT fallback = direct plans" begin
         buf0 = bslLD.backend_array(
             reshape(ComplexF64[sin(0.7i) + 1im * cos(0.3i^1.2) for i = 1:120], 5, 4, 6),
