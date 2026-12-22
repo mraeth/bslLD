@@ -175,6 +175,51 @@ end
         end
     end
 
+    @testset "Kinetic(dist; method) reaches the pushes" begin
+        # Chunked Fourier sweeps (the v sweep has a second v axis to chunk along) equal the unchunked ones to round-off;
+        # a Lagrange stencil gives a different result, so the method is the one used.
+        dt, E0 = 0.3, 0.4
+        E = bslLD.VectorField([
+            bslLD.ScalarField(fill(E0, Nx)),
+            bslLD.ScalarField(zeros(Nx)),
+            bslLD.ScalarField(zeros(Nx)),
+        ])
+        f0 = make().dist
+        step(method) = begin
+            sp = bslLD.Species(bslLD.Kinetic(bslLD.backend_copy(f0); method); q = -2.0, m = 4.0)
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase = 0.0)
+            bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
+            Array(sp.dist.data)
+        end
+        ref = step(bslLD.Fourier())
+        @test bslLD.Kinetic(f0).method == bslLD.Fourier()
+        @test maximum(abs, step(bslLD.Fourier(; chunks = 4)) .- ref) < 1e-13
+        @test maximum(abs, step(bslLD.Lagrange(4)) .- ref) > 1e-6
+    end
+
+    @testset "the method of Kinetic reaches the pushes" begin
+        # Kinetic(dist; method): chunked Fourier sweeps give the same step to round-off, Lagrange(4) a different one;
+        # backend_copy keeps the method.
+        dt, E0 = 0.3, 0.4
+        E = bslLD.VectorField([
+            bslLD.ScalarField(fill(E0, Nx)),
+            bslLD.ScalarField(zeros(Nx)),
+            bslLD.ScalarField(zeros(Nx)),
+        ])
+        step(method) = begin
+            sp = bslLD.Species(4.0, -2.0, bslLD.Kinetic(bslLD.backend_copy(make()).dist; method))
+            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase = 0.0)
+            bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
+            bslLD.push_free!(sp, grid, dt, bslLD.SecondHalf(); phase = 0.0)
+            sp
+        end
+        ref, chunked, lag = step(bslLD.Fourier()), step(bslLD.Fourier(; chunks = 4)), step(bslLD.Lagrange(4))
+        @test maximum(abs, chunked.dist.data .- ref.dist.data) < 1e-13
+        @test maximum(abs, lag.dist.data .- ref.dist.data) > 1e-6
+        @test bslLD.backend_copy(chunked).method == bslLD.Fourier(; chunks = 4)
+        @test bslLD.Kinetic(ref.dist).method == bslLD.Fourier()
+    end
+
     @testset "gyro-orbit limit (E = 0, b0 = 1): second order in dt" begin
         # With E = 0 the V step is the identity and the steps only advance the gyro-phase. The x displacement over T is
         # −∫ v_x dt with v_x = v1 cos ψ + v2 sin ψ, ψ = φ0 + Ω t; the scheme evaluates it with the midpoint rule at ¼ and ¾ of each

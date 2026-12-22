@@ -175,18 +175,19 @@ imposed at t^{n+1}. The E×B response of the drift species is in the stage opera
 fast-wave limit on Δt. Fields are periodic in x and y (and z); x1 may carry an arbitrary profile n₀(x1).
 
 ```julia
-el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # exb = :rk4, dealias = Padded()
-ions = bslLD.Species(1.0, 1.0, bslLD.Kinetic(f))
-solver = bslLD.ESChargeForm(; variable_coefficients = true, ion_response = :moments, anderson = 3, precondition_every = 50)
+el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, dealias = Padded()
+ions = bslLD.Species(1.0, 1.0, bslLD.Kinetic(f; method = bslLD.Fourier(; chunks = 8)))   # chunked sweeps: less memory
+solver = bslLD.ESChargeForm(; anderson = 3)                       # defaults: production values (see below)
 sol = bslLD.FieldSolution(E, B)
 bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)          # φ^n
-bslLD.step_es_charge_form!((ions, el), sol, grid, solver, dt; damping_rate = 1.0)
+bslLD.step_es_charge_form!((ions, el), sol, grid, solver, dt; damping_rate = 0.5)   # θ = 1/2 + κΔt
 ```
 
 - `FullDK`: full-f drift-kinetic species on its own 1V grid (v∥ in units of 1/√m), x-dependent T_e, optional v∥ and k_y filters.
-- `ESChargeForm`: `variable_coefficients` (nonlinear: the stage operator with n(x1, x2, x3), solved by GMRES from Krylov.jl on the
-  device, preconditioned with the x1-averaged operators, rebuilt every `precondition_every` steps), `anderson` depth,
-  `ion_response = :moments` (the ion density from velocity moments instead of a trial push), `merge_free` (the free streamings of
+- `ESChargeForm`, defaults = production values: `variable_coefficients = true` (nonlinear: the stage operator with n(x1, x2, x3),
+  solved by GMRES from Krylov.jl on the device to `rtol = 1e-6`, preconditioned with the x1-averaged operators, rebuilt every
+  `precondition_every = 50` steps; `false`: linear step with the x1-averaged operators), `anderson` depth (default 0),
+  `ion_response = :moments` with `ion_moment_order = 5` (the ion density from velocity moments; `:push`: trial push), `merge_free` (the free streamings of
   two steps fused, `es_sync_free!` before reading f), `adiabatic = (n, T)` (Boltzmann ions), `background` (fixed charge).
 - Runs on the backend of the field arrays (CPU, CUDA, AMDGPU). Walls come with the point-mirror boundary (separate).
 

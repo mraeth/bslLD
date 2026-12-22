@@ -104,7 +104,6 @@ end
                     ne;
                     T_e = 1.0,
                     Nv = 4,
-                    exb = :rk4,
                     dealias = bslLD.Padded(),
                 );
                 q = -1.0,
@@ -115,9 +114,10 @@ end
             ])
             sol = bslLD.FieldSolution(z3(), z3())
             solver = bslLD.ESChargeForm(;
-                variable_coefficients = true,
                 ion_response = resp,
                 ion_moment_order = order,
+                rtol = 1e-10,
+                precondition_every = 1,
             )
             bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)
             bslLD.step_es_charge_form!(

@@ -8,10 +8,9 @@
 #
 # Free part (`push_free!`): parallel streaming (`advectX!` along Bdir, `vdirs = (Bdir,)`). Field part:
 # the parallel kick (`push_field!`, `advectV!`) and the E×B advection (`push_drift!`) of the spectral
-# bracket with φ frozen over the step: one Euler step (`exb = :euler`, `exb_euler!`), exact at linear
-# order about an x-dependent F but first order in the E×B nonlinearity, or classical RK4
-# (`exb = :rk4`, `exb_rk4!`; stable for k_max|u_E|Δt ≤ 2.8), with the collocation bracket or the 3/2-padded one
-# (`dealias = Collocation() | Padded()`, RK4 only). In the charge-form step the
+# bracket with φ frozen over the step, by classical RK4 (`exb_rk4!`; stable for k_max|u_E|Δt ≤ 2.8; at linear order about an
+# x-dependent F the same as one Euler step), with the collocation bracket or the 3/2-padded one
+# (`dealias = Collocation() | Padded()`). In the charge-form step the
 # kick is applied in halves around the E×B push (`_push_stage!`), second order in their commutator.
 # A drift species: E×B density response and polarisation density in the field solve.
 # Filamentation filter (`vfilter`): the streaming makes F ∝ exp(−i k∥ v∥ t), whose v∥-Fourier wavenumber k∥t grows until it
@@ -27,22 +26,20 @@ struct FullDK{DG<:DistributionGrid,G<:Grid,MT,DA,VM,KF} <: DistributionModel
     grid::G       # x axes of the field grid, one v∥ axis
     T_e::Vector{Float64}  # electron temperature along x1 (the Maxwellian of the initial state and of G(k∥))
     method::MT    # Fourier() or Lagrange(order) for the parallel streaming
-    exb::Symbol   # :euler or :rk4 E×B push
-    dealias::DA   # Collocation() or Padded(): the bracket of the :rk4 push
+    dealias::DA   # Collocation() or Padded(): the bracket of the RK4 E×B push
     vmask::VM     # nothing, or the filter σ on the v∥ FFT wavenumbers (backend vector, shaped to broadcast against F)
     kyfilter::KF  # nothing, or (ν, k_c, n, (|k_y|/k_c)^(2n) on the x2 FFT wavenumbers, shaped to broadcast against F)
 end
 
 """
-    FullDK(field_grid, n; T_e, Nv = 64, vmax = 6, method = Fourier(), exb = :rk4, dealias = Padded(),
+    FullDK(field_grid, n; T_e, Nv = 64, vmax = 6, method = Fourier(), dealias = Padded(),
            vfilter = nothing, kyfilter = nothing)
 
 Full-f drift-kinetic model on the x axes of `field_grid` with a v∥ axis of `Nv` intervals (`Nv + 1`
 nodes) on ±`vmax` √max T_e, initialised as n(x) F_M(v∥; T_e(x1)) with the density `n` (an array of the spatial
 shape) and a Maxwellian normalised on the grid at every x1. `T_e`: a number, a vector along x1, or a function of x1. Species: `Species(FullDK(grid, n; T_e); q = -1, m = μ)`.
-The E×B advection needs b̂ = x̂3 (`field_grid.Bdir == 3`); `exb` is its time integrator over the
-step, `:rk4` (default) or `:euler` (one stage); `dealias` (`:rk4` only): [`Padded`](@ref) (default), the 3/2-padded
-bracket, or [`Collocation`](@ref).
+The E×B advection needs b̂ = x̂3 (`field_grid.Bdir == 3`); it is integrated over the step by RK4
+with φ frozen; `dealias`: [`Padded`](@ref) (default), the 3/2-padded bracket, or [`Collocation`](@ref).
 `vfilter`: nothing, or `(α, p)` of the filamentation filter exp(−α (|k_v|/k_v,max)^p) on the v∥ spectrum once per step
 (e.g. `(36, 36)`), against the recurrence at 2π/(k∥Δv∥).
 `kyfilter`: nothing, or `(ν, k_c, n)` of the hyperviscous damping exp(−ν Δt (|k_y|/k_c)^(2n)) of F in k_y (x2, periodic) once per
@@ -55,15 +52,10 @@ function FullDK(
     Nv::Int = 64,
     vmax::Real = 6,
     method = Fourier(),
-    exb::Symbol = :rk4,
     dealias::Union{Collocation,Padded} = Padded(),
     vfilter = nothing,
     kyfilter = nothing,
 )
-    exb in (:euler, :rk4) || throw(ArgumentError("exb must be :euler or :rk4, got :$exb"))
-    dealias isa Padded &&
-        exb !== :rk4 &&
-        throw(ArgumentError("dealias = Padded() needs exb = :rk4"))
     x1 = collect(field_grid.xaxes[1])
     Te =
         T_e isa Real ? fill(Float64(T_e), length(x1)) :
@@ -117,7 +109,7 @@ function FullDK(
             _on(sf.data, reshape((ky ./ kc) .^ (2nn), 1, Ny, ntuple(_ -> 1, nx - 1)...)),
         )
     end
-    return FullDK(dist, grid, Te, method, exb, dealias, vmask, kf)
+    return FullDK(dist, grid, Te, method, dealias, vmask, kf)
 end
 
 const FullDKSpecies = Species{<:AbstractFloat,<:FullDK}
@@ -175,8 +167,7 @@ push_drift!(sp, φ::ScalarField, grid::Grid, dt::Real) = sp
 
 function push_drift!(sp::FullDKSpecies, φ::ScalarField, grid::Grid, dt::Real)
     md = getfield(sp, :model)
-    md.exb === :rk4 ? exb_rk4!(md.dist, φ, md.grid, dt; md.dealias) :
-    exb_euler!(md.dist, md.dist, φ, md.grid, dt)
+    exb_rk4!(md.dist, φ, md.grid, dt; md.dealias)
     return sp
 end
 

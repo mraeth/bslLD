@@ -106,15 +106,14 @@ function _backend_es_steps()
         _host(ni) .*
         [1 + 1e-3 * cos(2π * y[j] / L + 0.3) * sin(4π * x[i] / L) for i = 1:Nx, j = 1:Ny]
     el = bslLD.Species(
-        bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, exb = :rk4, dealias = bslLD.Padded());
+        bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Padded());
         q = -1.0,
         m = μ,
     )
     z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
     sol = bslLD.FieldSolution(z3(), z3())
     solver = bslLD.ESChargeForm(;
-        variable_coefficients = true,
-        ion_response = :moments,
+        rtol = 1e-10,
         precondition_every = 2,
         anderson = 1,
         merge_free = true,

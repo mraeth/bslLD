@@ -22,7 +22,7 @@ function adi_setup(; N = (16, 8, 4), L = (40.0, 20.0, 300.0), ε = 1e-4, yz = tr
 end
 
 adi_el(grid, ne) = bslLD.Species(
-    bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 16, exb = :rk4, dealias = bslLD.Padded());
+    bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 16, dealias = bslLD.Padded());
     q = -1.0,
     m = 1 / 3670,
 )
@@ -37,14 +37,14 @@ adi_sol(sz) = (
         el = adi_el(grid, ne)
         solver = bslLD.ESChargeForm(;
             adiabatic = (n = n0, T = T),
-            variable_coefficients = true,
             rtol = 1e-13,
+            precondition_every = 1,
         )
         sol = adi_sol(size(ne))
         bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
         φ = sol.phi.data
         g = bslLD._es_geometry(grid, φ)
-        cp = solver.w * el.m / grid.b0^2
+        cp = el.m / grid.b0^2
         nd = bslLD._species_density(el, grid, 0.0)
         res = -nd .+ n0 .- (n0 ./ T) .* φ .+ cp .* bslLD._es_perp(nd, φ, g)
         ρ = n0 .- nd
@@ -59,8 +59,8 @@ adi_sol(sz) = (
             grid,
             bslLD.ESChargeForm(;
                 background = n0 .* ones(size(ne)),
-                variable_coefficients = true,
                 rtol = 1e-13,
+                precondition_every = 1,
             ),
         )
         @test maximum(abs, sol0.phi.data) > 100 * maximum(abs, φ)
@@ -89,6 +89,7 @@ adi_sol(sz) = (
                     background = bg,
                     variable_coefficients = vc,
                     rtol = 1e-13,
+                    precondition_every = 1,
                 ),
             )
             copy(sol.phi.data)
@@ -105,6 +106,7 @@ adi_sol(sz) = (
                 adiabatic = (n = n0, T = T),
                 variable_coefficients = vc,
                 rtol = 1e-13,
+                precondition_every = 1,
                 anderson = 2,
             )
             sol = adi_sol(size(ne))

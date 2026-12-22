@@ -48,14 +48,17 @@ Species
 
 # Full-orbit kinetic model (gyration in the rotating frame of the advectors).
 """
-    Kinetic(dist)
+    Kinetic(dist; method = Fourier())
 
 Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with the gyration in
-the rotating frame of the advectors.
+the rotating frame of the advectors. `method`: the advection method of the species pushes (`push_free!`,
+`push_field!`), e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`.
 """
-struct Kinetic{DG<:DistributionGrid} <: DistributionModel
+struct Kinetic{DG<:DistributionGrid,MT} <: DistributionModel
     dist::DG
+    method::MT
 end
+Kinetic(dist::DistributionGrid; method = Fourier()) = Kinetic(dist, method)
 
 function Species(m::Real, q::Real, model::AbstractModel)
     T = promote_type(typeof(float(m)), typeof(float(q)))
@@ -89,5 +92,5 @@ struct FirstHalf <: StepHalf end
 struct SecondHalf <: StepHalf end
 
 import PlasmaCore: backend_copy
-backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist))
+backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.method)
 backend_copy(sp::Species) = Species(sp.m, sp.q, backend_copy(getfield(sp, :model)))

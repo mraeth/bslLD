@@ -16,8 +16,7 @@
 #     + Σ_drift G(k∥) [(dt²/2)(q²/m) ∂∥(n̄ ∂∥) + q dt (b̂×∇n̄)·∇/b0]       parallel kick; E×B on n̄(x)
 #
 # with n̄(x) the species densities averaged over the Fourier axes at the predictor. The E×B term is
-# the implicit E×B response; `implicit_drift = false` leaves it out of A (the response is then only in
-# the trial push, i.e. lagged). G(k∥) = ⟨e^{−i k∥ v∥ dt/2}⟩ over the Maxwellian of the drift species on its
+# the implicit E×B response. G(k∥) = ⟨e^{−i k∥ v∥ dt/2}⟩ over the Maxwellian of the drift species on its
 # v∥ grid (the factor of the stage operator): the kick and the E×B push perturb f by ∂_v F_M and
 # F_M shapes, which the second X(dt/2) streams along b̂. Without it the corrections converge only slowly
 # once k∥ v_t dt ~ 1. Geometry: b̂ = x̂3; x1 carries the profile (periodic, spectral
@@ -41,13 +40,15 @@
 # (pseudo-spectral operators, projections, GMRES vectors) stays on the backend.
 
 """
-    ESChargeForm(; w = 1, implicit_drift = true, background = nothing, variable_coefficients = false,
-                 rtol = 1e-10, anderson = 0, ion_response = :push, ion_moment_order = 3, precondition_every = 1, moment_chunks = 8,
+    ESChargeForm(; background = nothing, variable_coefficients = true,
+                 rtol = 1e-6, anderson = 0, ion_response = :moments, ion_moment_order = 5, precondition_every = 50, moment_chunks = 8,
                  merge_free = false, adiabatic = nothing)
 
-Electrostatic quasineutral charge-form solve with the polarisation density (weight `w`) of the single
-drift species and an x1-dependent profile. `implicit_drift` puts the E×B response of the drift
-species into the stage operator. `background`: a fixed charge density (array of the spatial shape)
+Electrostatic quasineutral charge-form solve with the polarisation density of the single
+drift species and an x1-dependent profile. The E×B response of the drift species is part of the stage operator
+(implicit). The defaults are the values of nonlinear production runs (variable coefficients, GMRES to 1e-6, the ion
+moment predictor of order 5, the preconditioners rebuilt every 50 steps); a linear step with the x1-averaged operators is
+`variable_coefficients = false`. `background`: a fixed charge density (array of the spatial shape)
 added to the species charge, e.g. immobile ions with only a drift species in `species`.
 `variable_coefficients`: the densities n(x) of all axes in the stage operator and the polarisation density
 (nonlinear runs), solved by GMRES (Krylov.jl) to the relative residual `rtol`; otherwise their average over the Fourier
@@ -71,82 +72,71 @@ If the next step's Δt or phase differ from the ones assumed, it undoes the adva
 Boltzmann; e.g. the ions of an ETG model): their response enters the polarisation operator, P → P − diag(n0/T), and n0 the
 fixed charge. See [`step_es_charge_form!`](@ref).
 """
-Base.@kwdef struct ESChargeForm{BG}
-    w::Float64 = 1.0
-    implicit_drift::Bool = true
-    background::BG = nothing
-    variable_coefficients::Bool = false
-    rtol::Float64 = 1e-10
-    anderson::Int = 0
-    ion_response::Symbol = :push
-    ion_moment_order::Int = 3
-    precondition_every::Int = 1
-    moment_chunks::Int = 8                              # blocks of x points of the moment pass of the ion predictor
-    pcache::Base.RefValue{Any} = Ref{Any}(nothing)     # (key, W, age) of the reused preconditioner
-    qcache::Base.RefValue{Any} = Ref{Any}(nothing)     # (key, W, age) of the reused quasineutrality preconditioner
-    xopcache::Base.RefValue{Any} = Ref{Any}(nothing)   # x operators of the ion moment predictor (es_moment_predictor.jl)
-    merge_free::Bool = false
-    fcache::Dict{UInt,Any} = Dict{UInt,Any}()           # species (objectid of f) → (dt, phase) of an X(dt/2) applied ahead
-    adiabatic::Any = nothing                            # nothing or (n = n0(x1), T = T(x1)): Boltzmann ions (host vectors)
-    function ESChargeForm{BG}(
-        w,
-        implicit_drift,
-        background::BG,
+struct ESChargeForm{BG}
+    background::BG
+    variable_coefficients::Bool
+    rtol::Float64
+    anderson::Int
+    ion_response::Symbol
+    ion_moment_order::Int
+    precondition_every::Int
+    moment_chunks::Int                 # blocks of x points of the moment pass of the ion predictor
+    merge_free::Bool
+    adiabatic::Any                     # nothing or (n = n0(x1), T = T(x1)): Boltzmann ions (host vectors)
+    pcache::Base.RefValue{Any}         # (key, W, age) of the reused preconditioner
+    qcache::Base.RefValue{Any}         # (key, W, age) of the reused quasineutrality preconditioner
+    xopcache::Base.RefValue{Any}       # x operators of the ion moment predictor (es_moment_predictor.jl)
+    fcache::Dict{UInt,Any}             # species (objectid of f) → (dt, phase) of an X(dt/2) applied ahead
+end
+
+function ESChargeForm(;
+    background = nothing,
+    variable_coefficients::Bool = true,
+    rtol::Real = 1e-6,
+    anderson::Int = 0,
+    ion_response::Symbol = :moments,
+    ion_moment_order::Int = 5,
+    precondition_every::Int = 50,
+    moment_chunks::Int = 8,
+    merge_free::Bool = false,
+    adiabatic = nothing,
+)
+    ion_response in (:push, :moments) ||
+        throw(ArgumentError("ion_response must be :push or :moments"))
+    ion_moment_order >= 1 || throw(ArgumentError("ion_moment_order must be ≥ 1"))
+    precondition_every >= 1 || throw(ArgumentError("precondition_every must be ≥ 1"))
+    moment_chunks >= 1 || throw(ArgumentError("moment_chunks must be ≥ 1"))
+    if adiabatic !== nothing
+        (
+            hasproperty(adiabatic, :n) &&
+            hasproperty(adiabatic, :T) &&
+            length(adiabatic.n) == length(adiabatic.T)
+        ) || throw(
+            ArgumentError(
+                "adiabatic must be (n = n0, T = T), vectors along x1 of one length",
+            ),
+        )
+        all(>(0), adiabatic.T) || throw(ArgumentError("adiabatic: T must be positive"))
+        adiabatic =
+            (n = Float64.(collect(adiabatic.n)), T = Float64.(collect(adiabatic.T)))
+    end
+    return ESChargeForm{typeof(background)}(
+        background,
         variable_coefficients,
-        rtol,
+        Float64(rtol),
         anderson,
         ion_response,
         ion_moment_order,
-        precondition_every = 1,
-        moment_chunks = 8,
-        pcache = Ref{Any}(nothing),
-        qcache = Ref{Any}(nothing),
-        xopcache = Ref{Any}(nothing),
-        merge_free = false,
-        fcache = Dict{UInt,Any}(),
-        adiabatic = nothing,
-    ) where {BG}
-        ion_response in (:push, :moments) ||
-            throw(ArgumentError("ion_response must be :push or :moments"))
-        ion_moment_order >= 1 || throw(ArgumentError("ion_moment_order must be ≥ 1"))
-        precondition_every >= 1 || throw(ArgumentError("precondition_every must be ≥ 1"))
-        moment_chunks >= 1 || throw(ArgumentError("moment_chunks must be ≥ 1"))
-        if adiabatic !== nothing
-            (
-                hasproperty(adiabatic, :n) &&
-                hasproperty(adiabatic, :T) &&
-                length(adiabatic.n) == length(adiabatic.T)
-            ) || throw(
-                ArgumentError(
-                    "adiabatic must be (n = n0, T = T), vectors along x1 of one length",
-                ),
-            )
-            all(>(0), adiabatic.T) || throw(ArgumentError("adiabatic: T must be positive"))
-            adiabatic =
-                (n = Float64.(collect(adiabatic.n)), T = Float64.(collect(adiabatic.T)))
-        end
-        return new{BG}(
-            w,
-            implicit_drift,
-            background,
-            variable_coefficients,
-            rtol,
-            anderson,
-            ion_response,
-            ion_moment_order,
-            precondition_every,
-            moment_chunks,
-            pcache,
-            qcache,
-            xopcache,
-            merge_free,
-            fcache,
-            adiabatic,
-        )
-    end
+        precondition_every,
+        moment_chunks,
+        merge_free,
+        adiabatic,
+        Ref{Any}(nothing),
+        Ref{Any}(nothing),
+        Ref{Any}(nothing),
+        Dict{UInt,Any}(),
+    )
 end
-ESChargeForm(w, implicit_drift, background, args...) =
-    ESChargeForm{typeof(background)}(w, implicit_drift, background, args...)
 
 _to_host(a::Array) = a
 _to_host(a::AbstractArray) = Array(a)
@@ -272,11 +262,10 @@ _es_par(n, k3) = -k3^2 * _es_diag(n)
 
 # Single-index form of the stage operator of a species, without the streaming factor (`_es_operators` assembles all
 # indices); the reference of the tests.
-function _es_species_operator(sp, n, D, k2, k3, dt, b0, implicit_drift)
+function _es_species_operator(sp, n, D, k2, k3, dt, b0)
     c = dt^2 / 2 * sp.q^2 / sp.m
     if is_drift(sp)
         A = complex(c * _es_par(n, k3))
-        implicit_drift || return A
         return A + sp.q * dt / b0 * im * k2 * _es_diag(D * n)                # −dt u_E·∇n̄, u_E = b̂×∇φ/b0
     end
     return complex(c * (_es_perp(D, n, k2) + _es_par(n, k3)))
@@ -332,12 +321,12 @@ function _es_operators(
     ]
     d = findfirst(is_drift, collect(species))
     md = _drift_species(species)
-    cp = solver.w * md.m / grid.b0^2
+    cp = md.m / grid.b0^2
     D = g.D
     N1 = size(D, 1)
     parts = map(zip(species, ns)) do (sp, n)
         c = dt^2 / 2 * sp.q^2 / sp.m
-        ex = !(is_drift(sp) && solver.implicit_drift) ? nothing : _es_diag(D * n)
+        ex = is_drift(sp) ? _es_diag(D * n) : nothing
         (
             sp = sp,
             c = c,
@@ -656,7 +645,7 @@ end
 function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt, phase)
     ns = [_species_density(sp, grid, _phase_half(sp, grid, dt, phase)) for sp in species]
     nd = ns[findfirst(is_drift, collect(species))]
-    cp = solver.w * _drift_species(species).m / grid.b0^2
+    cp = _drift_species(species).m / grid.b0^2
     G = map(species) do sp
         (g.nx == 3 && is_drift(sp)) || return nothing
         _on(
@@ -679,11 +668,9 @@ function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry,
                 y .+= sp.q .* lin[i](φ)
             elseif is_drift(sp)
                 yd = c .* _es_par(n, φ, g)
-                solver.implicit_drift && (
-                    yd .+=
-                        sp.q * dt / grid.b0 .*
-                        (_exb_padded(sp) ? _es_exb_pad(n, φ, ppad) : _es_exb(n, φ, g))
-                )
+                yd .+=
+                    sp.q * dt / grid.b0 .*
+                    (_exb_padded(sp) ? _es_exb_pad(n, φ, ppad) : _es_exb(n, φ, g))
                 y .+= stream(yd, Gs)
             else
                 y .+= c .* (_es_par(n, φ, g) .+ _es_perp(n, φ, g))
@@ -750,7 +737,7 @@ function es_quasineutral_phi!(
 )
     g = _es_geometry(grid, sol.phi.data)
     md = _drift_species(species)
-    cp = solver.w * md.m / grid.b0^2
+    cp = md.m / grid.b0^2
     ρs = charge === nothing ? map(_ -> nothing, species) : charge     # per species: given charge density or nothing
     ρ =
         sum(
