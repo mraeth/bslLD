@@ -24,14 +24,14 @@ using LinearAlgebra: norm
         cat((c .* f for c = 1:nv)...; dims = 3) .+
         reshape(collect(1:nv) .* 0.1, 1, 1, :) .* g
     sp.dist.data .= bslLD.backend_array(fv)
-    P1 = bslLD._get_pad_plan(sp.dist, grid, nv)
-    k1, k2 = vec(P1.k[1]), vec(P1.k[2])
 
     # Reference, written from the definition with explicit mode numbers (no helper of the code): the derivatives of f and g
     # (Nyquist wavenumber zero) are placed on a 4× finer grid at their own mode numbers, the products formed there, and the
     # result is projected on the modes |m| < N/2.
     mode(i, N) = i - 1 <= N ÷ 2 ? i - 1 : i - 1 - N
     kept(m, N) = 2abs(m) < N
+    wavenumbers(N, L) = [kept(mode(i, N), N) ? 2π * mode(i, N) / L : 0.0 for i = 1:N]
+    K1, K2 = reshape(wavenumbers(N1, L1), :, 1), reshape(wavenumbers(N2, L2), 1, :)
     function onto(â, M1, M2)
         Z = zeros(ComplexF64, M1, M2)
         for j = 1:N2, i = 1:N1
@@ -44,7 +44,6 @@ using LinearAlgebra: norm
         M1, M2 = 4N1, 4N2
         sc = M1 * M2 / (N1 * N2)
         up(a, K) = real(bslLD.ifft(onto(im .* K .* bslLD.fft(complex(a)), M1, M2))) .* sc
-        K1, K2 = reshape(k1, :, 1), reshape(k2, 1, :)
         h = up(f, K1) .* up(g, K2) .- up(g, K1) .* up(f, K2)
         ĥ = bslLD.fft(complex(h)) ./ sc
         out = zeros(ComplexF64, N1, N2)
@@ -55,17 +54,16 @@ using LinearAlgebra: norm
         return real(bslLD.ifft(out))
     end
 
-    @testset "plan bracket = reference, whole and in batches (the last batch overlaps)" begin
+    @testset "plan bracket = reference, whole and in chunks (the last chunk overlaps)" begin
         refs = [ref_bracket(fv[:, :, s], g) for s = 1:nv]
         for nb in (nv, 3, 4)
             P = bslLD._get_pad_plan(sp.dist, grid, nb)
-            g1, g2 = bslLD._padded_gradient(g, k1, k2, P.M)
-            out = bslLD._exb_bracket_padded!(similar(fv), fv, g1, g2, P, nb)
+            out =
+                bslLD._exb_bracket_padded!(similar(fv), fv, bslLD._padded_gradient(g, P), P)
             @test maximum(norm(out[:, :, s] .- refs[s]) / norm(refs[s]) for s = 1:nv) <
                   1e-12
         end
         # collocation aliases
-        K1, K2 = reshape(k1, :, 1), reshape(k2, 1, :)
         d(a, K) = real(bslLD.ifft(im .* K .* bslLD.fft(complex(a))))
         col = d(f, K1) .* d(g, K2) .- d(g, K1) .* d(f, K2)
         @test norm(col .- ref_bracket(f, g)) / norm(ref_bracket(f, g)) > 1e-3
@@ -73,8 +71,7 @@ using LinearAlgebra: norm
 
     @testset "skew-symmetry" begin
         P = bslLD._get_pad_plan(sp.dist, grid, nv)
-        g1, g2 = bslLD._padded_gradient(g, k1, k2, P.M)
-        out = bslLD._exb_bracket_padded!(similar(fv), fv, g1, g2, P, nv)
+        out = bslLD._exb_bracket_padded!(similar(fv), fv, bslLD._padded_gradient(g, P), P)
         for s = 1:nv
             @test abs(sum(fv[:, :, s] .* out[:, :, s])) /
                   (norm(fv[:, :, s]) * norm(out[:, :, s])) < 1e-13
@@ -87,14 +84,13 @@ using LinearAlgebra: norm
         φ = bslLD.ScalarField(0.05 .* g)
         m0, f0 = sum(sp.dist.data), copy(sp.dist.data)
         foreach(
-            _ ->
-                bslLD.exb_rk4!(sp.dist, φ, grid, 20.0; dealias = bslLD.Padded(batches = 3)),
+            _ -> bslLD.exb_rk4!(sp.dist, φ, grid, 20.0; dealias = bslLD.Padded(chunks = 3)),
             1:5,
         )
         @test norm(sp.dist.data .- f0) / norm(f0) > 1e-3
         @test abs(sum(sp.dist.data) - m0) / m0 < 1e-13
         @test_throws TypeError bslLD.exb_rk4!(sp.dist, φ, grid, 1.0; dealias = :pad)
-        @test_throws ArgumentError bslLD.Padded(batches = 0)
+        @test_throws ArgumentError bslLD.Padded(chunks = 0)
         bslLD.release_advection_buffers!(sp.dist)
     end
 end

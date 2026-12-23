@@ -109,17 +109,21 @@ end
         @test f.data ≈ reference
     end
 
-    @testset "exb_rk4!: local order 5 (step doubling)" begin
+    @testset "exb_rk4!: local order 5 (step doubling), $dealias" for dealias in (
+        bslLD.Collocation(),
+        bslLD.Padded(),
+    )
+
         grid = exb_grid()
         fdata, phi, _ = exb_test_fields(grid)
         f = exb_distribution(grid, copy(fdata))
         function doubling_error(dt)
             f.data .= fdata
-            bslLD.exb_rk4!(f, phi, grid, dt)
+            bslLD.exb_rk4!(f, phi, grid, dt; dealias)
             a = copy(f.data)
             f.data .= fdata
-            bslLD.exb_rk4!(f, phi, grid, dt / 2)
-            bslLD.exb_rk4!(f, phi, grid, dt / 2)
+            bslLD.exb_rk4!(f, phi, grid, dt / 2; dealias)
+            bslLD.exb_rk4!(f, phi, grid, dt / 2; dealias)
             return maximum(abs, a .- f.data)
         end
         e = doubling_error.([0.04, 0.02, 0.01])

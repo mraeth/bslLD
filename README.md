@@ -71,7 +71,7 @@ end
 `advectX!`/`advectV!` take a `method` keyword:
 
 - `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
-  chunks along another axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
+  chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
   `f` less at `n = 8`, somewhat slower on small arrays); the result is the same to round-off.
 - `Lagrange(W)`: centred Lagrange stencil of even width `W ≥ 2`; required for non-periodic boundaries.
 
@@ -85,10 +85,10 @@ Wider stencils damp short wavelengths less: over 200 steps the amplitude retaine
 
 ### E×B push
 
-`exb_rk4!(f, phi, grid, dt; dealias = Collocation())` advances ∂f/∂t = {f, φ/B₀} (φ frozen) by classical RK4.
-`dealias = Collocation()` forms the bracket on the grid; `Padded(; batches = 8)` uses the 3/2-padded bracket, which has no
-aliasing and keeps all modes, in `batches` blocks along the last velocity axis (the buffers of one block, about 12 copies of
-`f` otherwise; same result to round-off).
+`exb_rk4!(f, phi, grid, dt; dealias = Padded())` advances ∂f/∂t = {f, φ/B₀} (φ frozen) by classical RK4.
+`Padded(; chunks = 8)` uses the 3/2-padded bracket, which has no aliasing and keeps all modes, in at most `chunks` chunks along
+the last velocity axis (the buffers of one chunk, about 6.5 copies of `f` at `chunks = 1`; same result to round-off).
+`Collocation()` forms the bracket on the grid, which aliases.
 
 The advection runs on the active backend (see [Backend Selection](#backend-selection)) and does not
 synchronise the device; synchronise before timing it. Buffers are cached per distribution;

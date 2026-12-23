@@ -59,14 +59,6 @@ end
 Adapt.@adapt_structure XShiftContext
 Adapt.@adapt_structure VShiftContext
 
-@inline function (ctx::XShiftContext)(index::Int)
-    return compute_x_multiplier(ctx, index)
-end
-
-@inline function (ctx::VShiftContext)(index::Int)
-    return compute_v_multiplier(ctx, index)
-end
-
 # Departure-point characteristics, shared by the Fourier and Lagrange paths.
 @inline function _x_displacement(ctx::XShiftContext, ivs)
     xdisp = zero(eltype(ctx.k))
@@ -76,24 +68,12 @@ end
     return xdisp
 end
 
-@inline function compute_x_multiplier(ctx::XShiftContext, index::Int)
-    ixs, ivs = index_1d_to_combined(index, ctx.sizes_x, ctx.sizes_v)
-    return cis(-ctx.dt * ctx.k[ixs[ctx.dir]] * ctx.vth * _x_displacement(ctx, ivs))
-end
-
 @inline function _v_displacement(ctx::VShiftContext, ixs)
     delta_v = zero(eltype(ctx.k))
     for dv = 1:length(ctx.e_components)
         delta_v += ctx.e_components[dv][ixs...] * ctx.rot[dv]
     end
     return delta_v
-end
-
-@inline function compute_v_multiplier(ctx::VShiftContext, index::Int)
-    ixs, ivs = index_1d_to_combined(index, ctx.sizes_x, ctx.sizes_v)
-    return cis(
-        -ctx.dt * ctx.k[ivs[ctx.dir]] * ctx.electric_scale * _v_displacement(ctx, ixs),
-    )
 end
 
 # --- AdvectionPlan: cached data and lazily allocated buffers for advection ---
@@ -152,7 +132,7 @@ function Base.:*(p::PermutedFFTPlan, x)
 end
 
 # Forward and unnormalised inverse (`bfft`) in-place plans along axis `d` of `buf`; the sweep puts the 1/n into its phase
-# table (`_multiply_phase!(…; scale)`), which saves a separate scaling pass. The permuted fallback uses one buffer for both, and
+# table (`_phase_table(…; scale)`), which saves a separate scaling pass. The permuted fallback uses one buffer for both, and
 # `shared[]` (created on first use, the size of `buf`) for every axis: each axis reshapes it to its permuted shape.
 # The direct plan is used wherever it can be planned (always on the CPU and cuFFT); the permuted copy is the fallback when
 # planning fails (rocFFT: "batching dims must be sequential").
@@ -212,8 +192,7 @@ end
 
 # Phase factors of one Fourier sweep from a table. The v-shift phase depends on (x, k_v) only and the x-shift phase on
 # (k_x, v) only, so the table has prod(sizes_x) × n or n × prod(sizes_v) entries and the multiply is a broadcast over
-# the array reshaped to (…, n, …): no index arithmetic, rotation or cis per element. The table entries are those of
-# `compute_v_multiplier`/`compute_x_multiplier` (with the rotation entries `ctx.rot`), times `scale` (the 1/n of the
+# the array reshaped to (…, n, …): no index arithmetic, rotation or cis per element. The entries are multiplied by `scale` (the 1/n of the
 # unnormalised inverse FFT). It is the same for every chunk of a sweep, so it is built once (`_phase_table`) and
 # applied per chunk (`_apply_phase!`).
 function _phase_table(ctx::VShiftContext; scale = 1)
@@ -264,16 +243,18 @@ Spectral shift. Exact for periodic data (`|g| == 1` at every wavenumber), and
 the default for every direction.
 
 A sweep transforms all of f at once (`chunks = 1`, with a complex work buffer the size of f) or in at most `chunks`
-chunks along another axis of the same kind (another v axis for a v sweep, another x axis for an x sweep), with a work
+chunks along the longest other axis of the same kind (a v axis for a v sweep, an x axis for an x sweep), with a work
 buffer of one chunk. The result is the same to round-off; chunking saves memory (two copies of f at 8 chunks) and costs
 some speed on small arrays. A sweep with no other axis of its kind is not chunked.
 """
 struct Fourier
     chunks::Int
+    Fourier(chunks::Integer) = new(_check_chunks(Fourier, chunks))
 end
-Fourier(; chunks::Int = 1) =
-    chunks >= 1 ? Fourier(chunks) :
-    throw(ArgumentError("Fourier: chunks = $chunks must be at least 1"))
+Fourier(; chunks::Integer = 1) = Fourier(chunks)
+
+_check_chunks(T, chunks) =
+    chunks >= 1 ? chunks : throw(ArgumentError("$T: chunks = $chunks must be at least 1"))
 
 """
     Lagrange(W)  ==  Lagrange{W}()
@@ -979,19 +960,18 @@ end
 # only its new slices (the sweep is pointwise along the chunk axis), so there is one plan per axis. Unchunked, the single
 # chunk is all of f.
 
-# (chunk axis, chunk length) of a sweep along array axis `axis` of an array of size `sz` with NX x axes; unchunked: the last
-# axis at full length (which may be `axis` itself, as then the one chunk is all of f).
+# (chunk axis, chunk length) of a sweep along array axis `axis` of an array of size `sz` with NX x axes: the longest other
+# axis of the same kind (the last one of equal lengths). Unchunked: the last axis at full length (which may be `axis`
+# itself, as then the one chunk is all of f).
 function _sweep_chunking(sz, NX, axis, nchunks)
-    grp = axis <= NX ? (1:NX) : ((NX+1):length(sz))
-    i = nchunks > 1 ? findlast(d -> d != axis && sz[d] > 1, grp) : nothing
-    i === nothing && return (length(sz), sz[end])
-    c = grp[i]
-    return (c, cld(sz[c], min(nchunks, sz[c])))
+    grp = filter(d -> d != axis && sz[d] > 1, axis <= NX ? (1:NX) : ((NX+1):length(sz)))
+    (nchunks == 1 || isempty(grp)) && return (length(sz), sz[end])
+    c = argmax(d -> (sz[d], d), grp)
+    return (c, cld(sz[c], nchunks))
 end
 
 # Complex chunk array and in-place FFT plans along `axis` for chunks of length `cm` along axis `c`. The memory is one flat
-# buffer, large enough for the chunks of every axis, and an array of the chunk's shape on its leading part. Plans and
-# buffers of other chunk counts are dropped (they would stay allocated until `release_advection_buffers!`).
+# buffer, large enough for the chunks of every axis, and an array of the chunk's shape on its leading part.
 function _sweep_plans!(
     plan::AdvectionPlan,
     f::DistributionGrid{DT,NX},
@@ -1002,14 +982,6 @@ function _sweep_plans!(
 ) where {DT,NX}
     sz = size(f.data)
     s = ntuple(d -> d == c ? cm : sz[d], length(sz))
-    lock(_plan_cache_lock) do
-        for k in collect(keys(plan.buffers))
-            k isa Tuple &&
-                k[1] in (:sweepbuf, :sweepplans, :sweepperm) &&
-                k[2] != nchunks &&
-                delete!(plan.buffers, k)
-        end
-    end
     flat = _buffer!(plan, (:sweepbuf, nchunks)) do
         chunkings = (_sweep_chunking(sz, NX, a, nchunks) for a in eachindex(sz))
         similar(
@@ -1037,7 +1009,7 @@ function _advect!(f, plan, m::Fourier, ::Periodic, contexts, axes)
     for (ctx, axis) in zip(contexts, axes)
         c, cm = _sweep_chunking(sz, length(ctx.sizes_x), axis, m.chunks)
         buf, (fwd, inv) = _sweep_plans!(plan, f, axis, c, cm, m.chunks)
-        T = _phase_table(ctx; scale = 1 / sz[axis])
+        T = _phase_table(ctx; scale = 1 / eltype(f.data)(sz[axis]))
         f3 = reshape(
             f.data,
             prod(sz[1:(c-1)]; init = 1),
@@ -1064,16 +1036,7 @@ _advect!(f, plan, ::Fourier, bc, contexts, axes) = throw(
 # Tiled sweeps run in place; the others ping-pong between `f.data` and the plan's work
 # buffer, so at most one copy back is made at the end. `tiled = false` forces the general
 # kernel (used by the tests to check that both give bit-identical results).
-function _advect!(
-    f,
-    plan,
-    method::Lagrange,
-    bc,
-    contexts,
-    _axes;
-    tiled::Bool = true,
-    chunks::Int = 8,
-)
+function _advect!(f, plan, method::Lagrange, bc, contexts, _axes; tiled::Bool = true)
     order = stencil_order(method)
     src = f.data
     for ctx in contexts
