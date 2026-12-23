@@ -1,6 +1,6 @@
 using LinearAlgebra: norm, qr, Diagonal
 # Electrostatic charge form with an x1 profile (step_es_charge_form!) and the full-f DK species (FullDK).
-using LinearAlgebra: eigvals, pinv, norm
+using LinearAlgebra: eigvals, pinv, norm, nullspace
 
 function es_setup(;
     Nx = 16,
@@ -37,18 +37,33 @@ function es_setup(;
         bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf))
     ni = bslLD.compute_density(ions.dist, grid).data
     el = bslLD.Species(
-        bslLD.FullDK(
-            grid,
-            ni .* (1 .+ ε .* cos.(2π .* y' ./ Ly));
-            T_e = 1.0,
-            Nv = 8,
-            dealias = bslLD.Collocation(),
-        );
+        bslLD.FullDK(grid, ni .* (1 .+ ε .* cos.(2π .* y' ./ Ly)); T_e = 1.0, Nv = 8);
         q = -1.0,
         m = μ,
     )
     z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
     return (ions, el), grid, bslLD.FieldSolution(z3(), z3())
+end
+
+# n̄ operators at one (k2, k3) as x1 matrices, written out: ∇⊥·(n ∇⊥), and the charge response of a species to the stage field
+# without its parallel streaming.
+es_perp_matrix(D, n, k2) = D * Diagonal(n) * D - k2^2 * Diagonal(n)
+# φ ↦ n'(x1) φ without aliasing, as the padded push: the convolution of the modes |k| < N/2.
+function es_padded_product(D, n)
+    N = length(n)
+    m = [i < N ÷ 2 ? i : i - N for i = 0:(N-1)]
+    F = [cis(-2π * k * j / N) for k in m, j = 0:(N-1)]
+    n̂ = Dict(zip(m, F * (D * n) ./ N))
+    kept(k) = abs(k) < N ÷ 2
+    return F' *
+           [kept(a) && kept(b) && kept(a - b) ? n̂[a-b] : 0.0im for a in m, b in m] *
+           F ./ N
+end
+function es_response_matrix(sp, n, D, k2, k3, dt, b0)
+    c = dt^2 / 2 * sp.q^2 / sp.m
+    bslLD.is_drift(sp) &&
+        return Diagonal(-c * k3^2 .* n) + sp.q * dt / b0 * im * k2 * es_padded_product(D, n)
+    return c * (es_perp_matrix(D, n, k2) - k3^2 * Diagonal(n))
 end
 
 @testset "ES charge form with a profile" begin
@@ -61,13 +76,13 @@ end
 
     @testset "quasineutral φ" begin
         sp, grid, sol = es_setup()
-        solver = bslLD.ESChargeForm(; variable_coefficients = false)
+        solver = bslLD.ESChargeForm()
         bslLD.es_quasineutral_phi!(sol, sp, grid, solver)
         g = bslLD._es_geometry(grid)
-        n = bslLD._es_mean_x(bslLD._species_density(sp[2], grid, 0.0), g)
+        n = bslLD._es_mean_x(bslLD._species_density(sp[2], grid), g)
         ρ̂ = bslLD._es_fft(sum(bslLD.moments_at(s, grid, 0.0)[1] for s in sp), g)
         φ̂ = bslLD._es_fft(sol.phi.data, g)
-        P = sp[2].m * bslLD._es_perp(g.D, n, g.k[2][1])
+        P = sp[2].m * es_perp_matrix(g.D, n, g.k[2][1])
         @test maximum(abs, ρ̂[:, 2] .+ P * φ̂[:, 2]) <= 1e-14   # densities O(1)
     end
 
@@ -81,6 +96,7 @@ end
         for (i, s) in enumerate(sp)
             trial(φ_) = bslLD._es_trial_rho(
                 (s,),
+                (nothing,),
                 (saved[i],),
                 φ_,
                 bslLD.es_field(φ_, grid, g),
@@ -89,8 +105,8 @@ end
                 0.0,
             )
             Δρ = bslLD._es_fft(trial(φ) .- trial(zero(φ)), g)[:, 2]
-            n = bslLD._es_mean_x(bslLD._species_density(s, grid, 0.0), g)
-            A = bslLD._es_species_operator(s, n, g.D, g.k[2]..., dt, grid.b0)
+            n = bslLD._es_mean_x(bslLD._species_density(s, grid), g)
+            A = es_response_matrix(s, n, g.D, g.k[2]..., dt, grid.b0)
             @test maximum(abs, Δρ .- A * bslLD._es_fft(φ, g)[:, 2]) <=
                   (i == 1 ? 1e-2 : 1e-4) * maximum(abs, Δρ)
         end
@@ -104,18 +120,12 @@ end
         grid = bslLD.Grid([0.0, 0.0, -1.0], [Lx, 100.0, 1.0], [Nx, 4, 2], 2, 1.0, 3)
         x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])
         n0 = [exp(a * sin(2π * x[i] / Lx)) for i = 1:Nx, j = 1:4]
-        solver = bslLD.ESChargeForm(; background = n0, variable_coefficients = false)
+        solver = bslLD.ESChargeForm(; background = n0, rtol = 1e-13)
         g = bslLD._es_geometry(grid)
         cols = map(1:Nx) do i
             pert = [1 + 1e-6 * (k == i) * cos(2π * y[j] / 100) / n0[k, j] for k = 1:Nx, j = 1:4]
             el = bslLD.Species(
-                bslLD.FullDK(
-                    grid,
-                    n0 .* pert;
-                    T_e = 1.0,
-                    Nv = 8,
-                    dealias = bslLD.Collocation(),
-                );
+                bslLD.FullDK(grid, n0 .* pert; T_e = 1.0, Nv = 8);
                 q = -1.0,
                 m = μ,
             )
@@ -130,13 +140,21 @@ end
                 sol,
                 grid,
                 solver,
-                bslLD.SimulationTime(dt, dt),
+                bslLD.SimulationTime(dt, dt);
+                corrections = 4,
             )
             (φ0, bslLD._es_fft(sol.phi.data, g)[:, 2])
         end
         L0, L1 = reduce(hcat, first.(cols)), reduce(hcat, last.(cols))
         ev = eigvals(L1 * pinv(L0; rtol = 1e-8))
         @test maximum(abs, ev) <= 1 + 1e-8
+        # the frequencies: P ∂t φ̂ = −G φ̂ with G the E×B response, on the complement of the zigzag
+        P = es_perp_matrix(g.D, n0[:, 1], 2π / 100) .* μ
+        G = -im * (2π / 100) * es_padded_product(g.D, n0[:, 1])
+        Z = nullspace([(-1.0)^i for _ = 1:1, i = 1:Nx])
+        ω = eigvals(Z' * G * Z, Z' * P * Z) ./ im
+        pred = (1 .- im .* ω .* dt ./ 2) ./ (1 .+ im .* ω .* dt ./ 2)
+        @test maximum(w -> minimum(abs, ev .- w), pred) < 1e-8
         @test count(>(1e-3), abs.(ev)) == Nx - 1          # one zero: the projected x-Nyquist mode
     end
 
@@ -172,7 +190,7 @@ end
                 )
                 bslLD.advance!(simTime, grid)
                 push!(fs, Array(sp[1].data))
-                push!(pending, !isempty(solver.fcache))
+                push!(pending, haskey(solver.cache, :ahead))
             end
             return fs, pending, Array(sol.phi.data)
         end
@@ -189,11 +207,58 @@ end
         @test q1 == [true, false] && rd(g1[2], g0[2]) < 1e-10
     end
 
+    @testset "merge_free: only species streamed by Fourier; init_fields resets a solver" begin
+        function run(method, merge; solver = bslLD.ESChargeForm(; rtol = 1e-10), nmax = 2)
+            sp, grid, _ = es_setup()
+            ions = bslLD.Species(bslLD.Kinetic(sp[1].dist; method); q = 1.0, m = 1.0)
+            species = (ions, sp[2])
+            sol, t =
+                bslLD.init_fields(species, grid, solver), bslLD.SimulationTime(0.05, 0.1)
+            for _ = 1:nmax
+                bslLD.step_es_charge_form!(
+                    species,
+                    sol,
+                    grid,
+                    solver,
+                    t;
+                    merge_free = merge,
+                )
+                bslLD.advance!(t, grid)
+            end
+            return copy(ions.data)
+        end
+        for method in (bslLD.Lagrange(4), bslLD.Fourier(; chunks = 2))
+            @test run(method, true) ≈ run(method, false) rtol = 1e-10
+        end
+        solver = bslLD.ESChargeForm(; rtol = 1e-10)
+        run(bslLD.Fourier(), true; solver, nmax = 1)                # stopped with f ahead
+        @test haskey(solver.cache, :ahead)
+        @test run(bslLD.Fourier(), true; solver) ≈ run(bslLD.Fourier(), true) rtol = 1e-10
+    end
+
+    @testset "GMRES that does not converge warns" begin
+        sp, grid, sol = es_setup()
+        g = bslLD._es_geometry(grid)
+        b = [sin(i + 2.3j) for i in axes(sol.phi.data, 1), j in axes(sol.phi.data, 2)]
+        W = bslLD._es_inverses(
+            bslLD._es_operators(sp, grid, bslLD.ESChargeForm(), g, 0).P,
+            g,
+        )
+        M(φ) = bslLD._es_perp(1 .+ 0.9 .* b, φ, g)
+        @test_logs (:warn, r"not converged") bslLD._es_krylov(
+            M,
+            b,
+            W,
+            g;
+            rtol = 1e-12,
+            maxiter = 2,
+        )
+    end
+
     @testset "stable far above the fast-wave limit" begin
         let
             sp, grid, sol = es_setup()
-            solver =
-                bslLD.ESChargeForm(; variable_coefficients = false, ion_response = :push)
+            solver = bslLD.ESChargeForm(; ion_response = :push)
             bslLD.es_quasineutral_phi!(sol, sp, grid, solver)
             φ0 = maximum(abs, sol.phi.data)
             simTime = bslLD.SimulationTime(0.05, 0.5)
@@ -213,10 +278,11 @@ end
         end
     end
 
-    @testset "variable coefficients: the stage equation holds at finite amplitude" begin
+    @testset "the stage equation holds at finite amplitude" begin
         # Electrons on a fixed background, n_e = n0 (1 + a cos(k_y y + 0.3) sin(2 k_x x)), a = 3e-3 (E×B CFL ≈ 0.25 of the
         # RK4 push). With the operator of the predictor density n(x, y) the corrections converge to the stage equation
-        # ρ(φ^m) + P*(φ^m − (1−θ)φ^n)/θ = 0 (1e-10 after 8); the y-averaged operator stalls at a defect O(a) (2.8e-3).
+        # ρ(φ^m) + P*(φ^m − (1−θ)φ^n)/θ = 0; with an operator that does not match the push they stall. Δt ≈ 70 × the fast-wave
+        # limit.
         Nx, Ny, Lx, μ, dt, κ = 16, 8, 100.0, 1 / 3670, 0.05, 1.0
         θ = 0.5 + κ * dt
         grid = bslLD.Grid([0.0, 0.0, -1.0], [Lx, 100.0, 1.0], [Nx, Ny, 2], 2, 1.0, 3)
@@ -228,22 +294,14 @@ end
                 i = 1:Nx, j = 1:Ny
             ]
         g = bslLD._es_geometry(grid)
-        defect = map((true, false)) do vc
-            el = bslLD.Species(
-                bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Collocation());
-                q = -1.0,
-                m = μ,
-            )
-            solver = bslLD.ESChargeForm(;
-                background = n0,
-                variable_coefficients = vc,
-                rtol = 1e-10,
-            )
+        defect = let
+            el = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4); q = -1.0, m = μ)
+            solver = bslLD.ESChargeForm(; background = n0, rtol = 1e-10)
             z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
             sol = bslLD.FieldSolution(z3(), z3())
             bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
             φn = copy(sol.phi.data)
-            nstar = bslLD._species_density(el, grid, 0.0)
+            nstar = bslLD._species_density(el, grid)
             φm = bslLD.step_es_charge_form!(
                 (el,),
                 sol,
@@ -259,50 +317,10 @@ end
                 bslLD._es_project(bslLD.moments_at(el, grid, 0.0)[1] .+ n0 .+ Pφ, g),
             ) / maximum(abs, Pφ)
         end
-        @test defect[1] < 1e-8
-        @test defect[2] > 1e-3
+        @test defect < 1e-8
     end
 
-    @testset "padded RK4 E×B push: the corrections converge at Δt ≫ the fast-wave limit" begin
-        # The stage operator's E×B term is the padded product of the push; with the collocation term instead the defect
-        # stalls (Δt = 0.05 ≈ 70 × the fast-wave limit).
-        Nx, Ny, Lx, μ, dt, κ = 16, 8, 100.0, 1 / 3670, 0.05, 1.0
-        θ = 0.5 + κ * dt
-        grid = bslLD.Grid([0.0, 0.0, -1.0], [Lx, 100.0, 1.0], [Nx, Ny, 2], 2, 1.0, 3)
-        x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])
-        n0 = [exp(0.05Lx / 2π * sin(2π * x[i] / Lx)) for i = 1:Nx, j = 1:Ny]
-        ne =
-            n0 .* [
-                1 + 1e-4 * cos(2π * y[j] / 100 + 0.3) * sin(4π * x[i] / Lx) for
-                i = 1:Nx, j = 1:Ny
-            ]
-        g = bslLD._es_geometry(grid)
-        el = bslLD.Species(
-            bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Padded());
-            q = -1.0,
-            m = μ,
-        )
-        solver = bslLD.ESChargeForm(; background = n0, rtol = 1e-10, precondition_every = 1)
-        z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
-        sol = bslLD.FieldSolution(z3(), z3())
-        bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
-        φn = copy(sol.phi.data)
-        nstar = bslLD._species_density(el, grid, 0.0)
-        φm = bslLD.step_es_charge_form!(
-            (el,),
-            sol,
-            grid,
-            solver,
-            bslLD.SimulationTime(dt, dt);
-            damping_rate = κ,
-            corrections = 4,
-        )
-        Pφ = μ .* bslLD._es_perp(nstar, (φm .- (1 - θ) .* φn) ./ θ, g)
-        @test maximum(
-            abs,
-            bslLD._es_project(bslLD.moments_at(el, grid, 0.0)[1] .+ n0 .+ Pφ, g),
-        ) / maximum(abs, Pφ) < 1e-6
-    end
+
     @testset "quasineutrality solve with a reused (stale) preconditioner: same φ" begin
         # precondition_every > 1 reuses the n̄ polarisation inverses of es_quasineutral_phi! between calls; GMRES still
         # meets rtol, so φ of a different state (another n̄) equals the freshly preconditioned solve to that tolerance.
@@ -319,7 +337,6 @@ end
                 ];
                 T_e = 1.0,
                 Nv = 4,
-                dealias = bslLD.Collocation(),
             );
             q = -1.0,
             m = μ,
@@ -329,13 +346,12 @@ end
         fresh = bslLD.ESChargeForm(; background = n0, rtol = 1e-10, precondition_every = 1)
         s1, s2 = bslLD.FieldSolution(z3(), z3()), bslLD.FieldSolution(z3(), z3())
         bslLD.es_quasineutral_phi!(s1, (state(1e-4, 0.3),), grid, reused)     # builds the cache from this n̄
-        @test reused.qcache[].age == 1
+        @test reused.cache[:quasineutrality].age == 1
         el = state(0.3, 1.1)                                                  # another state: n̄(x1) changed by 30 %
         it = Int[]
         bslLD.es_quasineutral_phi!(s1, (el,), grid, reused; iters = it)
-        @test reused.qcache[].age == 2
+        @test reused.cache[:quasineutrality].age == 2
         bslLD.es_quasineutral_phi!(s2, (el,), grid, fresh)
-        @test fresh.qcache[] === nothing
         @test maximum(abs, s1.phi.data .- s2.phi.data) / maximum(abs, s2.phi.data) < 1e-8
         @test it[1] > 0
     end
@@ -353,15 +369,7 @@ end
         z = collect(grid.xaxes[3])
         n = [1 + 0.1 * cos(z[k]) for i = 1:4, j = 1:4, k = 1:8]
         mk(vf) = bslLD.Species(
-            bslLD.FullDK(
-                grid,
-                n;
-                T_e = 1.0,
-                Nv = 31,
-                vmax = 6,
-                vfilter = vf,
-                dealias = bslLD.Collocation(),
-            );
+            bslLD.FullDK(grid, n; T_e = 1.0, Nv = 31, vmax = 6, vfilter = vf);
             q = -1.0,
             m = 1.0,
         )
@@ -407,14 +415,7 @@ end
         y = collect(grid.xaxes[2])
         n = [1 + 0.1 * cos(y[j]) + 0.05 * sin(3y[j]) for i = 1:4, j = 1:8, k = 1:4]   # k_y = 1, 3 (L_y = 2π)
         mk(kf) = bslLD.Species(
-            bslLD.FullDK(
-                grid,
-                n;
-                T_e = 1.0,
-                Nv = 15,
-                kyfilter = kf,
-                dealias = bslLD.Collocation(),
-            );
+            bslLD.FullDK(grid, n; T_e = 1.0, Nv = 15, kyfilter = kf);
             q = -1.0,
             m = 1.0,
         )
@@ -452,11 +453,7 @@ end
         Ef = bslLD.es_field(φa, grid)
         E = bslLD.VectorField([bslLD.ScalarField(Ef[d].data) for d = 1:3])
         n0 = [exp(0.05L / 2π * sin(2π * x[i] / L)) for i = 1:8, j = 1:8, l = 1:4]
-        fresh() = bslLD.Species(
-            bslLD.FullDK(grid, n0; T_e = 1.0, Nv = 16, dealias = bslLD.Padded());
-            q = -1.0,
-            m = μ,
-        )
+        fresh() = bslLD.Species(bslLD.FullDK(grid, n0; T_e = 1.0, Nv = 16); q = -1.0, m = μ)
         F(sp) = getfield(sp, :model).dist.data
         lie!(sp, dt) =
             (bslLD.push_field!(sp, E, grid, dt); bslLD.push_drift!(sp, φ, grid, dt))
@@ -480,24 +477,11 @@ end
         x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])
         N, Ny = length(x), length(y)
         n = [1 + 0.1 * cos(π * x[i] / L) for i = 1:N, j = 1:Ny]
-        a = bslLD.FullDK(grid, n; T_e = 1.0, Nv = 32, dealias = bslLD.Collocation())
-        b = bslLD.FullDK(
-            grid,
-            n;
-            T_e = fill(1.0, N),
-            Nv = 32,
-            dealias = bslLD.Collocation(),
-        )
+        a = bslLD.FullDK(grid, n; T_e = 1.0, Nv = 32)
+        b = bslLD.FullDK(grid, n; T_e = fill(1.0, N), Nv = 32)
         @test a.dist.data == b.dist.data
         Te(x) = 1 + 0.5 * cos(π * x / L)
-        md = bslLD.FullDK(
-            grid,
-            n;
-            T_e = Te,
-            Nv = 64,
-            vmax = 8,
-            dealias = bslLD.Collocation(),
-        )
+        md = bslLD.FullDK(grid, n; T_e = Te, Nv = 64, vmax = 8)
         v = collect(md.grid.vaxes[1])
         dv = md.grid.delta[3]
         F = md.dist.data
@@ -523,15 +507,15 @@ end
         Bm = Q * Diagonal(vcat([0.95, 0.9, -0.9], range(-0.1, 0.1, length = n - 3))) * Q'
         c = cos.(0.37 .* (1:n))
         xs = (Diagonal(ones(n)) - Bm) \ c
-        err(m) = (
-            acc = bslLD._Anderson(m, zeros(n));
-            x = zeros(n);
-            for _ = 1:25
-                x = bslLD._anderson!(acc, x, Bm * x .+ c)
-            end;
-            norm(x .- xs) / norm(xs)
-        )
-        @test err(0) > 1e-2              # 0.11
-        @test err(3) < 1e-6              # 8.5e-9
+        x, y, Gs, Rs = zeros(n), zeros(n), Vector{Float64}[], Vector{Float64}[]
+        for _ = 1:25
+            x = bslLD._anderson!(Gs, Rs, x, Bm * x .+ c)
+            y = Bm * y .+ c
+        end
+        @test norm(y .- xs) > 1e-2 * norm(xs)               # plain: 0.11
+        @test norm(x .- xs) < 1e-6 * norm(xs)               # 8.5e-9
+        # two equal residuals in a row (the converged state): the plain iterate, no singular solve
+        Gs, Rs = Vector{Float64}[], Vector{Float64}[]
+        @test all(_ -> bslLD._anderson!(Gs, Rs, xs, copy(xs)) == xs, 1:3)
     end
 end

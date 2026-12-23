@@ -175,10 +175,10 @@ imposed at t^{n+1}. The E×B response of the drift species is in the stage opera
 fast-wave limit on Δt. Fields are periodic in x and y (and z); x1 may carry an arbitrary profile n₀(x1).
 
 ```julia
-el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, dealias = Padded()
+el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, 3/2-padded
 ions = bslLD.Species(bslLD.Kinetic(grid; method = bslLD.Fourier(; chunks = 8)); q = 1.0, m = 1.0)   # f = 0; chunked sweeps: less memory
 ions.data .= bslLD.backend_array(f0)
-solver = bslLD.ESChargeForm(; anderson = 3)                       # defaults: production values (see below)
+solver = bslLD.ESChargeForm()                                     # defaults: production values (see below)
 sol = bslLD.init_fields((ions, el), grid, solver)                 # φ, E from quasineutrality; B = b0 b̂
 simTime = bslLD.SimulationTime(dt, T)
 while bslLD.continue_advection(simTime)
@@ -190,13 +190,13 @@ end
 `init_fields(species, grid, solver; E, B)` also starts the electromagnetic solvers, from the given initial `E` and `B`.
 
 - `FullDK`: full-f drift-kinetic species on its own 1V grid (v∥ in units of 1/√m), x-dependent T_e, optional v∥ and k_y filters.
-- `ESChargeForm`, defaults = production values: `variable_coefficients = true` (nonlinear: the stage operator with n(x1, x2, x3),
-  solved by GMRES from Krylov.jl on the device to `rtol = 1e-6`, preconditioned with the x1-averaged operators, rebuilt every
-  `precondition_every = 50` steps; `false`: linear step with the x1-averaged operators), `anderson` depth (default 0),
-  `ion_response = :moments` with `ion_moment_order = 5` (the ion density from velocity moments; `:push`: trial push), `adiabatic = (n, T)` (Boltzmann ions), `background` (fixed charge).
+- `ESChargeForm`, defaults = production values: the stage operator with n(x1, x2, x3) is solved by GMRES (Krylov.jl) on the
+  device to `rtol = 1e-6`, preconditioned with the x1-averaged operators, rebuilt every `precondition_every = 50` steps;
+  `ion_response = :moments` with `ion_moment_order = 5` (the ion density from velocity moments; `:push`: trial push),
+  `adiabatic = (n, T)` (Boltzmann ions), `background` (fixed charge).
 - `step_es_charge_form!(…; merge_free = true)` fuses the free streamings of this step and the next (faster) and leaves the ion f
   half a free step ahead: use it only on steps after which f is not read (`merge_free = !output`). φ, E and the electrons are at
-  t^{n+1} in any case, and the last step of `simTime` is never merged.
+  t^{n+1} in any case, and the last step of `simTime` is never merged. Only ions with the method `Fourier` are merged.
 - Runs on the backend of the field arrays (CPU, CUDA, AMDGPU). Walls come with the point-mirror boundary (separate).
 
 ### Darwin / hybrid-kinetic (EM, low-frequency)
@@ -309,7 +309,7 @@ bslLD/
 | `Dierckx.jl` | Spline interpolation for BSL back-tracing |
 | `StaticArrays.jl` | Fixed-size arrays in hot loops |
 | `ProgressMeter.jl` | Progress bars for long simulations |
-| `Krylov.jl`, `LinearOperators.jl` | GMRES of the charge-form stage solves (on the device) |
+| `Krylov.jl` | GMRES of the charge-form stage solves (on the device) |
 
 **Optional / weak dependency:**
 

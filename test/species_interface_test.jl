@@ -189,28 +189,6 @@ end
         @test polar.dist isa bslLD.DistributionGridImpl{1,2,bslLD.Polar}
     end
 
-    @testset "Kinetic(dist; method) reaches the pushes" begin
-        # Chunked Fourier sweeps (the v sweep has a second v axis to chunk along) equal the unchunked ones to round-off;
-        # a Lagrange stencil gives a different result, so the method is the one used.
-        dt, E0 = 0.3, 0.4
-        E = bslLD.VectorField([
-            bslLD.ScalarField(fill(E0, Nx)),
-            bslLD.ScalarField(zeros(Nx)),
-            bslLD.ScalarField(zeros(Nx)),
-        ])
-        f0 = make().dist
-        step(method) = begin
-            sp = bslLD.Species(bslLD.Kinetic(bslLD.backend_copy(f0); method); q = -2.0, m = 4.0)
-            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase = 0.0)
-            bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
-            Array(sp.dist.data)
-        end
-        ref = step(bslLD.Fourier())
-        @test bslLD.Kinetic(f0).method == bslLD.Fourier()
-        @test maximum(abs, step(bslLD.Fourier(; chunks = 4)) .- ref) < 1e-13
-        @test maximum(abs, step(bslLD.Lagrange(4)) .- ref) > 1e-6
-    end
-
     @testset "the method of Kinetic reaches the pushes" begin
         # Kinetic(dist; method): chunked Fourier sweeps give the same step to round-off, Lagrange(4) a different one;
         # backend_copy keeps the method.

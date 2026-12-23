@@ -20,5 +20,6 @@ using bslLD
     include("es_charge_form_test.jl")
     include("es_moment_predictor_test.jl")
     include("adiabatic_ions_test.jl")
+    include("bernstein_test.jl")
     include("gpu_test.jl")
 end

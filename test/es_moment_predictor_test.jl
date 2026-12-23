@@ -1,10 +1,6 @@
 # Moment predictor of the ES stage solve (ESChargeForm(ion_response = :moments), es_moment_predictor.jl): kick formula,
 # streaming series and one step against the trial push (periodic x1, Fourier ions).
 
-# M** after the kick as spatial arrays.
-ep_kicked(P, E) =
-    (K = bslLD._ep_kicked_packed(P, E); [reshape(K[:, k], P.xs) for k in eachindex(P.mons)])
-
 function ep_ions(; Nx = 8, Ny = 4, Nv = 32, vm = 8.0, L = 20.0, m = 1.0, q = 1.0)
     grid = bslLD.Grid(
         [0.0, 0.0, -vm, -vm, -vm],
@@ -40,12 +36,12 @@ end
             bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
             E = bslLD.es_field(φ, grid, g)
             P = bslLD._moment_predictor(sp, grid, dt, phase, 3)
-            Mk = ep_kicked(P, E)
+            Mk = bslLD._ep_kicked(P, E)
             bslLD.push_field!(sp, E, grid, dt; phase)
             P2 = bslLD._moment_predictor(sp, grid, dt, phase, 3)
-            err = maximum(eachindex(Mk)) do j
-                c = maximum(abs, Mk[j] .- P.M[j])          # the change by the kick
-                c < 1e-14 ? 0.0 : maximum(abs, P2.M[j] .- Mk[j]) / c
+            err = maximum(axes(Mk, 2)) do j
+                c = maximum(abs, Mk[:, j] .- P.M[:, j])    # the change by the kick
+                c < 1e-14 ? 0.0 : maximum(abs, P2.M[:, j] .- Mk[:, j]) / c
             end
             @test err < 1e-6                                 # spectral v shift at Δv = 0.5: 1.8e-7
         end
@@ -61,11 +57,12 @@ end
             saved = bslLD.save_state(sp)
             E, E0 = bslLD.es_field(φ, grid, g), bslLD.es_field(zero(φ), grid, g)
             push(E_, φ_) =
-                bslLD._es_trial_rho((sp,), (saved,), φ_, E_, grid, dt, phase) ./ q
+                bslLD._es_trial_rho((sp,), (nothing,), (saved,), φ_, E_, grid, dt, phase) ./
+                q
             n0 = push(E0, zero(φ))
             Δ = push(E, φ) .- n0
             P = bslLD._moment_predictor(sp, grid, dt, phase, order)
-            p0 = bslLD._predict_density(P, E0, g)
+            p0 = bslLD._predict_density(P, E0)
             nonyq(a) = (
                 â = bslLD.fft(a);
                 â[size(a, 1)÷2+1, :] .= 0;
@@ -73,7 +70,7 @@ end
                 real(bslLD.ifft(â))
             )
             return (
-                maximum(abs, nonyq(bslLD._predict_density(P, E, g) .- p0 .- Δ)) /
+                maximum(abs, nonyq(bslLD._predict_density(P, E) .- p0 .- Δ)) /
                 maximum(abs, Δ),
                 maximum(abs, nonyq(p0 .- n0)) / maximum(abs, n0 .- sum(n0) / length(n0)),
             )
@@ -99,11 +96,7 @@ end
                     1 + 1e-3 * cos(2π * y[j] / 40 + 0.3) * sin(4π * x[i] / 40) for
                     i in eachindex(x), j in eachindex(y)
                 ]
-            el = bslLD.Species(
-                bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Padded());
-                q = -1.0,
-                m = μ,
-            )
+            el = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4); q = -1.0, m = μ)
             z3() = bslLD.VectorField([
                 bslLD.ScalarField(zeros(length(x), length(y))) for _ = 1:3
             ])
@@ -146,9 +139,9 @@ end
             g = bslLD._es_geometry(grid)
             bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
             P = bslLD._moment_predictor(sp, grid, dt, phase, 3)
-            pr(a) = bslLD._predict_density(P, bslLD.es_field(φ .+ a .* δφ, grid, g), g)
+            pr(a) = bslLD._predict_density(P, bslLD.es_field(φ .+ a .* δφ, grid, g))
             fd = (8 .* (pr(ε) .- pr(-ε)) .- (pr(2ε) .- pr(-2ε))) ./ (12ε)
-            J = bslLD._predict_density_jacobian(P, bslLD.es_field(φ, grid, g), g)
+            J = bslLD._predict_density_jacobian(P, bslLD.es_field(φ, grid, g))
             res = maximum(abs, J(bslLD.es_field(δφ, grid, g)) .- fd) / maximum(abs, fd)
             @test res < 1e-8                                 # 2.8e-11
         end

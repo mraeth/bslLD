@@ -52,7 +52,7 @@ relmax(a, b) = maximum(abs, a .- b) / maximum(abs, b)
         bslLD.advectX!(a, grid, t1)
         n1 = bslLD.compute_density(a.dist, grid).data
         bslLD.advectX!(a, grid, t2)
-        n = bslLD._fused_advect_x!(b, grid, (t1, t2); density_after = 1)
+        n = bslLD._fused_advect_x!(b, grid, (t1, t2))
         @test relmax(n, n1) < 1e-13
         @test relmax(b.dist.data, a.dist.data) < 1e-13
         # the undo of the second shift returns to the state after the first (exact without Nyquist modes)

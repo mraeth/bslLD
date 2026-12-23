@@ -13,29 +13,18 @@
 #   n^{n+1} = Σ_α (−vth τ)^{|α|}/α! ∂^α M**_α,
 #
 # truncated at |α| = order: relative error ≈ (kτ)⁴/8 at order 3 and 4, (kτ)⁶/48 at order 5 for f^* near a Maxwellian
-# (odd moments small); all axes spectrally.
+# (odd moments small); all x axes spectrally: one batched FFT of the M**_α and one inverse.
 #
 # The moments are one pass over f^* for the v∥ powers, then one kernel launch for all monomials (blocks of 16 accumulated
 # in registers, one thread per point and block), packed as (points, monomials); everything else is on spatial arrays.
 
 _ep_monomials(order) = [(p, q, m - p - q) for m = 0:order for p = m:-1:0 for q = (m-p):-1:0]
 
-struct _MomentPredictor{A,B,T,XS}
-    M::Vector{A}                     # M_α of f^* in u, spatial arrays on the backend
-    xs::XS                           # the spatial shape
-    mons::Vector{NTuple{3,Int}}
+struct _MomentPredictor{B,T}
+    M::B                             # the moments M_α of f^* in u, packed as (points, monomials), on the backend
     Rd::SMatrix{3,3,Float64,9}       # R(−δ)
     s::Float64                       # eas dt
-    vτ::Float64                      # vth dt/2
-    Mk::B                            # the moments packed as (points, monomials)
-    tl::T                            # term lists of the kick and its derivatives (`_ep_terms`), on the backend
-    xop::Base.RefValue{Any}          # x1 operators and y, z series coefficients for a geometry (`_ep_xop`), cached
-end
-
-# From the packed moments `Mall` (points × monomials, `_ep_moments_packed`) of the spatial shape xs.
-function _MomentPredictor(Mall, xs, mons, Rd, s, vτ, xop)
-    M = [reshape(view(Mall, :, j), xs) for j in eachindex(mons)]
-    return _MomentPredictor(M, xs, mons, Rd, s, vτ, Mall, _ep_terms(mons, Mall), xop)
+    t::T                             # constant tables of the kick and the streaming series (`_ep_tables`)
 end
 
 @inline _ep_fma_block(acc::NTuple{NB,T}, fv, Wt, j0, iv, nj) where {NB,T} = ntuple(
@@ -87,28 +76,13 @@ end
 
 const _EP_BLOCK = 16
 
-# Moments ∫ W(w1, w2) w3^r f dw of a kinetic species, b̂ = x̂3, for the monomials α = (p, q, r) in `mons` and each weight
-# function in `wfuns`: wfun(U1, U2, p, q) → the n1 × n2 weights on the (w1, w2) grid, with U1, U2 the components of
-# u = R(−eas phase) w there (u3 = w3). Packed as (points, (weight function, monomial)), column (i − 1) nm + j. Two
-# stages: the powers of w3 (one pass over f), then the (w1, w2) weights on the x × v⊥ fields, NB at a time.
-_ep_plain(U1, U2, p, q) = U1 .^ p .* U2 .^ q
+# Moments ∫ u^α f dw of a kinetic species, b̂ = x̂3, for the monomials α = (p, q, r) in `mons`, with u = R(−eas phase) w
+# (u3 = w3), packed as (points, monomials). Two stages: the powers of w3 (one pass over f), then the (w1, w2) weights
+# U1^p U2^q on the x × v⊥ fields, _EP_BLOCK monomials at a time. In _EP_CHUNKS blocks of x points: the buffer of the w3 powers
+# holds one block.
+const _EP_CHUNKS = 8
 
-# The same as one vector of spatial arrays per weight function (tests).
-function _ep_moments(sp::KineticSpecies, grid::Grid, phase, mons, wfuns = (_ep_plain,))
-    Mall = _ep_moments_packed(sp, grid, phase, mons, wfuns)
-    xs = size(sp.dist.data)[1:length(grid.xaxes)]
-    nm = length(mons)
-    return [[reshape(Mall[:, (i-1)*nm+j], xs) for j = 1:nm] for i in eachindex(wfuns)]
-end
-
-function _ep_moments_packed(
-    sp::KineticSpecies,
-    grid::Grid,
-    phase,
-    mons,
-    wfuns = (_ep_plain,);
-    chunks::Int = 8,
-)
+function _ep_moments(sp::KineticSpecies, grid::Grid, phase, mons)
     f = sp.dist.data
     NX, NV = length(grid.xaxes), length(grid.vaxes)
     NV == 3 && grid.Bdir == 3 ||
@@ -120,23 +94,22 @@ function _ep_moments_packed(
     U2 = [Ru[2, 1] * a + Ru[2, 2] * b for a in w[1], b in w[2]]
     xs = size(f)[1:NX]
     nx, n12 = prod(xs), n1 * n2
-    nm, nk = length(mons), length(wfuns)
+    nm = length(mons)
     rmax = maximum(α -> α[3], mons)
     be = get_backend(f)
     # weight rows sorted by the v∥ power r, in blocks of NB with one r each; col: row → output column
-    rows = [(r, i, j) for r = 0:rmax for i = 1:nk for j = 1:nm if mons[j][3] == r]
-    Wh = zeros(length(rows), n12)
-    Threads.@threads for row in eachindex(rows)
-        r, i, j = rows[row]
-        Wh[row, :] .= vec(wfuns[i](U1, U2, mons[j][1], mons[j][2]))
+    col = Int32[j for r = 0:rmax for j = 1:nm if mons[j][3] == r]
+    Wh = zeros(nm, n12)
+    Threads.@threads for row in eachindex(col)
+        p, q, _ = mons[col[row]]
+        Wh[row, :] .= vec(U1 .^ p .* U2 .^ q)
     end
-    col = Int32[(i - 1) * nm + j for (r, i, j) in rows]
     boff, bj0, bj1 = Int32[], Int32[], Int32[]
     lo = 1
-    while lo <= length(rows)
-        r = rows[lo][1]
+    while lo <= nm
+        r = mons[col[lo]][3]
         hi = lo
-        while hi < length(rows) && hi - lo + 1 < _EP_BLOCK && rows[hi+1][1] == r
+        while hi < nm && hi - lo + 1 < _EP_BLOCK && mons[col[hi+1]][3] == r
             hi += 1
         end
         push!(boff, r * n12)
@@ -144,13 +117,12 @@ function _ep_moments_packed(
         push!(bj1, hi)
         lo = hi + 1
     end
-    out = similar(f, nx, nm * nk)
+    out = similar(f, nx, nm)
     dv = prod(grid.delta[(NX+1):(NX+NV)])
     up(a) = _on(f, a)
     Wd, boffd, bj0d, bj1d, cold, w3 =
         up(Wh), up(boff), up(bj0), up(bj1), up(col), _on(f, w[3])
-    # in chunks of x points: G holds the v∥ powers of one chunk (R/n3 of f for all x at once)
-    nc = cld(nx, max(1, min(chunks, nx)))
+    nc = cld(nx, min(_EP_CHUNKS, nx))
     G = similar(f, nc, n12, rmax + 1)
     G2 = reshape(G, nc, :)
     f3 = reshape(f, nx, n12, n3)
@@ -177,84 +149,71 @@ function _ep_moments_packed(
 end
 
 """
-    _moment_predictor(sp, grid, dt, phase, order; chunks = 8, xop = Ref{Any}(nothing))
+    _moment_predictor(sp, grid, dt, phase, order, cache = Dict())
 
 Predictor of the density of the kinetic species `sp` (holding f^* after X(dt/2)) after C X(dt/2), from its moments up
-to `order` (all axes spectrally); see [`_predict_density`](@ref). The moment pass runs in `chunks` blocks of x points
-(pointwise in x: the same result), with the buffer of the v∥ powers of one block. `xop`: the cache of the x operators.
+to `order`; see [`_predict_density`](@ref). `cache` keeps the tables that do not depend on the step.
 """
 function _moment_predictor(
     sp::KineticSpecies,
     grid::Grid,
     dt,
     phase,
-    order::Integer;
-    chunks::Int = 8,
-    xop = Ref{Any}(nothing),
+    order::Integer,
+    cache = Dict(),
 )
-    eas, vth = electric_acceleration_scale(sp), thermal_velocity(sp)
+    f = sp.dist.data
     p½ = _phase_half(sp, grid, dt, phase)
     p¾ = _kinetic_time(sp, grid, dt, phase, 0.75, 0.5).phase
-    mons = _ep_monomials(order)
-    Mall = _ep_moments_packed(sp, grid, p¾, mons; chunks)
+    vτ = thermal_velocity(sp) * dt / 2
+    key = (:moment_tables, typeof(f), size(f), Tuple(grid.delta), order, vτ)
     return _MomentPredictor(
-        Mall,
-        size(sp.dist.data)[1:length(grid.xaxes)],
-        mons,
+        _ep_moments(sp, grid, p¾, _ep_monomials(order)),
         R(grid.Bdir, -gyro_angle(sp, p¾ - p½)),
-        eas * dt,
-        vth * dt / 2,
-        xop,
+        electric_acceleration_scale(sp) * dt,
+        get!(() -> _ep_tables(f, grid, _ep_monomials(order), vτ), cache, key),
     )
 end
 
 # The predictor of the species, or nothing (trial push).
 _moment_predictor(sp, grid, dt, phase, solver::ESChargeForm) =
     solver.ion_response === :moments && sp isa KineticSpecies ?
-    _moment_predictor(
-        sp,
-        grid,
-        dt,
-        phase,
-        solver.ion_moment_order;
-        chunks = solver.moment_chunks,
-        xop = solver.xopcache,
-    ) : nothing
+    _moment_predictor(sp, grid, dt, phase, solver.ion_moment_order, solver.cache) : nothing
 
-# Term lists of M**_k = Σ_n c_n d^γ_n M_{j_n} (the kick, `lists[1]`) and of its derivatives ∂M**_k/∂d_l (`lists[1 + l]`):
-# per monomial k the terms ptr[k] … ptr[k+1] − 1 with the source monomial j, coefficient c and exponents γ, on the backend
-# of `like`.
-function _ep_terms(mons, like)
+# The constant tables, on the backend of f:
+#   ptr, js, cs, g   the kick M**_k = Σ_n c_n d^γ_n M_{j_n}: per monomial k the terms ptr[k] … ptr[k+1] − 1 with the source
+#                    monomial j, the coefficient c and the exponents γ;
+#   lower            per axis l, (the column of the monomial α − e_l, the factor α_l): ∂M**_α/∂d_l = α_l M**_{α−e_l};
+#   S                per x axis the factor (−vτ i k)^p/p! of the streaming series, shaped to broadcast against (k, monomials).
+function _ep_tables(f, grid, mons, vτ)
     idx = Dict(α => j for (j, α) in enumerate(mons))
-    lists = map(0:3) do l
-        ptr, js, cs, g = [1], Int32[], Float64[], NTuple{3,Int32}[]
-        for α in mons
-            for β in mons
-                all(β .<= α) || continue
-                γ = α .- β
-                c = prod(binomial.(α, β))
-                if l > 0
-                    γ[l] == 0 && continue
-                    c *= γ[l]
-                    γ = γ .- ntuple(m -> m == l ? 1 : 0, 3)
-                end
-                push!(js, idx[β])
-                push!(cs, c)
-                push!(g, γ)
-            end
-            push!(ptr, length(js) + 1)
+    ptr, js, cs, g = Int32[1], Int32[], Float64[], NTuple{3,Int32}[]
+    for α in mons
+        for β in mons
+            all(β .<= α) || continue
+            push!(js, idx[β])
+            push!(cs, prod(binomial.(α, β)))
+            push!(g, α .- β)
         end
-        up(a) = _on(like, a)
+        push!(ptr, length(js) + 1)
+    end
+    up(a) = _on(f, a)
+    lower = ntuple(3) do l
+        e = ntuple(==(l), 3)
         (
-            ptr = up(Int32.(ptr)),
-            js = up(js),
-            cs = up(cs),
-            g1 = up(first.(g)),
-            g2 = up(getindex.(g, 2)),
-            g3 = up(last.(g)),
+            up(Int32[α[l] > 0 ? idx[α .- e] : 1 for α in mons]),
+            up(Float64[α[l] for _ = 1:1, α in mons]),
         )
     end
-    return lists
+    nx = length(grid.xaxes)
+    x = zeros(Tuple(length.(grid.xaxes)))
+    S = ntuple(3) do d
+        k = d <= nx ? spectral_wavenumbers(x, grid, d) : zeros(1)     # no x3 axis: k = 0
+        s = [(-vτ * im * κ)^α[d] / factorial(α[d]) for κ in k, α in mons]
+        up(reshape(s, ntuple(i -> i == d ? length(k) : 1, nx)..., :))
+    end
+    gs = ntuple(l -> up(getindex.(g, l)), 3)
+    return (; ptr = up(ptr), js = up(js), cs = up(cs), g = gs, lower, S)
 end
 
 @inline _ep_pw(x, n) = (y = one(x); for _ = 1:n
@@ -284,139 +243,47 @@ end; y)
     out[i, k] = acc
 end
 
-function _ep_poly(M, d, t)
+# The kick displacement d = s R(−δ) E, three vectors over the points.
+_ep_displacement(P::_MomentPredictor, E) =
+    ntuple(i -> P.s .* sum(j -> P.Rd[i, j] .* vec(E[j].data), 1:3), 3)
+
+# M** after the kick by the field E (a VectorField on the backend), packed (points, monomials).
+function _ep_kicked(P::_MomentPredictor, E)
+    M, t = P.M, P.t
     out = similar(M)
     be = get_backend(M)
-    _ep_poly_kernel!(be)(
-        out,
-        M,
-        d...,
-        t.ptr,
-        t.js,
-        t.cs,
-        t.g1,
-        t.g2,
-        t.g3;
-        ndrange = size(M),
-    )
+    d = _ep_displacement(P, E)
+    _ep_poly_kernel!(be)(out, M, d..., t.ptr, t.js, t.cs, t.g...; ndrange = size(M))
     KernelAbstractions.synchronize(be)
     return out
 end
 
-_ep_field(E) = (vec(E[1].data), vec(E[2].data), vec(E[3].data))
-_ep_rot(Rm, s, e, i) = s .* (Rm[i, 1] .* e[1] .+ Rm[i, 2] .* e[2] .+ Rm[i, 3] .* e[3])
-
-# M** after the kick by the field E (a VectorField on the backend), packed (points, monomials).
-function _ep_kicked_packed(P::_MomentPredictor, E)
-    e = _ep_field(E)
-    d = ntuple(i -> _ep_rot(P.Rd, P.s, e, i), 3)
-    return _ep_poly(P.Mk, d, P.tl[1])
-end
-
-_ep_ipow(k, n) = (y = one(complex(eltype(k))) .+ 0 .* k; for _ = 1:n
-    y = y .* (im .* k)
-end; y)   # (ik)^n
-
-# The streaming as X_{qr} = Σ_n A_n M**_{k_n} along x1 (A_n = (−vth τ)^p/p! D^p: N1 × N1, D the x1 derivative of the
-# geometry), then the x2, x3 series Σ_{qr} S_{qr} X_{qr}, S_{qr} = (−vth τ)^{q+r}/(q! r!) (ik2)^q (ik3)^r. Built on the
-# host for the geometry g, uploaded once and cached in `P.xop` (the cache of the solver, since the predictor is rebuilt
-# every step: the operators depend on the grid, the monomials and vτ, not on the step).
-function _ep_xop(P::_MomentPredictor, g::_ESGeometry)
-    key = (typeof(g.Dd), g.D, g.k, P.mons, P.vτ)
-    c = P.xop[]
-    c !== nothing && isequal(c.key, key) && return c
-    qrs = unique((α[2], α[3]) for α in P.mons)
-    mats, ks, ptr = Matrix{Float64}[], Int32[], Int32[1]
-    for (q, r) in qrs
-        for (k, α) in enumerate(P.mons)
-            α[2] == q && α[3] == r || continue
-            push!(mats, ((-P.vτ)^α[1] / factorial(α[1])) .* g.D^α[1])
-            push!(ks, k)
-        end
-        push!(ptr, length(ks) + 1)
-    end
-    S = zeros(ComplexF64, length(qrs), size(g.k)...)
-    for (n, (q, r)) in enumerate(qrs), J in CartesianIndices(g.k)
-        k2, k3 = g.k[J]
-        S[n, J] =
-            (-P.vτ)^(q + r) / (factorial(q) * factorial(r)) * (im * k2)^q * (im * k3)^r
-    end
-    up(x) = _on(g.Dd, x)
-    c = (
-        key = key,
-        A = up(reduce((x, y) -> cat(x, y; dims = 3), mats)),
-        ptr = up(ptr),
-        ks = up(ks),
-        S = up(reshape(S, 1, size(S)...)),
-        nqr = length(qrs),
-    )
-    P.xop[] = c
-    return c
-end
-
-# X[i1, n, r] = Σ_{terms of qr n} Σ_j A[i1, j, term] K[j, r, k] (K the packed kicked moments as (N1, rest, monomials)).
-@kernel function _ep_xsweep_kernel!(X, @Const(A), @Const(K), @Const(ptr), @Const(ks))
-    i1, n, r = @index(Global, NTuple)
-    acc = zero(eltype(X))
-    for t = ptr[n]:(ptr[n+1]-1)
-        k = ks[t]
-        for j in axes(A, 2)
-            acc += A[i1, j, t] * K[j, r, k]
-        end
-    end
-    X[i1, n, r] = acc
-end
-
-# The density from the packed kicked moments K: x1 by the operators of `_ep_xop`, then the x2, x3 series in Fourier space
-# (one batched FFT).
-function _ep_stream_packed(P::_MomentPredictor, K, g::_ESGeometry)
-    c = _ep_xop(P, g)
-    xs = P.xs
-    N1, nr = xs[1], prod(xs[2:end])
-    K3 = reshape(K, N1, nr, :)
-    X = similar(K, N1, c.nqr, nr)
-    be = get_backend(X)
-    _ep_xsweep_kernel!(be)(X, c.A, K3, c.ptr, c.ks; ndrange = size(X))
-    KernelAbstractions.synchronize(be)
-    X̂ = reshape(
-        _planned_fft(complex(reshape(X, N1 * c.nqr, xs[2:end]...)), 2:g.nx),
-        N1,
-        c.nqr,
-        xs[2:end]...,
-    )
-    n̂ = sum(c.S .* X̂; dims = 2)
-    return real(_planned_fft(reshape(n̂, xs), 2:g.nx, true))
+# The density Σ_α S_α ∂^α K_α from the packed kicked moments K.
+function _ep_stream(P::_MomentPredictor, K, xs)
+    nx = length(xs)
+    K̂ = _planned_fft(complex(reshape(K, xs..., :)), 1:nx)
+    K̂ .*= .*(P.t.S...)
+    return real(_planned_fft(dropdims(sum(K̂; dims = nx + 1); dims = nx + 1), 1:nx, true))
 end
 
 """
-    _predict_density(P::_MomentPredictor, E, g)
+    _predict_density(P::_MomentPredictor, E)
 
 Density after C X(dt/2) with the stage field E (= −∇φ, on the backend), from the moments of f^*.
 """
-_predict_density(P::_MomentPredictor, E, g::_ESGeometry) =
-    _ep_stream_packed(P, _ep_kicked_packed(P, E), g)
+_predict_density(P::_MomentPredictor, E) = _ep_stream(P, _ep_kicked(P, E), size(E[1].data))
 
-# Linearisation of the predicted density at the field E (Newton operator of the stage solve): the kicked moments are
-# polynomials in d = s R(−δ) E, so δM**_α = Σ_j δE_j L_{α,j} with L_{α,j} = s Σ_i Rd[i, j] ∂M**_α/∂d_i. The coefficient
-# fields L are formed once at E (`_ep_terms` lists of the derivatives); the streaming is linear in M**.
-function _ep_jacobian_fields(P::_MomentPredictor, E)
-    e = _ep_field(E)
-    d = ntuple(i -> _ep_rot(P.Rd, P.s, e, i), 3)
-    Kd = ntuple(l -> _ep_poly(P.Mk, d, P.tl[1+l]), 3)
-    return ntuple(3) do j
-        P.s .* (P.Rd[1, j] .* Kd[1] .+ P.Rd[2, j] .* Kd[2] .+ P.Rd[3, j] .* Kd[3])
+"""
+    _predict_density_jacobian(P::_MomentPredictor, E)
+
+The linearisation of [`_predict_density`](@ref) at the field E (Newton operator of the stage solve): a function
+δE ↦ δn = Σ_l stream(∂M**/∂d_l δd_l) (δE a VectorField on the backend).
+"""
+function _predict_density_jacobian(P::_MomentPredictor, E)
+    K = _ep_kicked(P, E)
+    ∂K = map(((col, fac),) -> K[:, col] .* fac, P.t.lower)
+    return δE -> begin
+        δd = _ep_displacement(P, δE)
+        _ep_stream(P, .+(map((a, b) -> a .* b, ∂K, δd)...), size(δE[1].data))
     end
-end
-
-"""
-    _predict_density_jacobian(P::_MomentPredictor, E, g)
-
-The linearisation of [`_predict_density`](@ref) at the field E: a function δE ↦ δn (δE a VectorField on the backend).
-"""
-function _predict_density_jacobian(P::_MomentPredictor, E, g::_ESGeometry)
-    L = _ep_jacobian_fields(P, E)
-    return δE -> (
-        e = _ep_field(δE);
-        _ep_stream_packed(P, L[1] .* e[1] .+ L[2] .* e[2] .+ L[3] .* e[3], g)
-    )
 end

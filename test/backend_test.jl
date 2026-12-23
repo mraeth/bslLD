@@ -37,44 +37,51 @@ _reldiff(a, b) = norm(a .- b) / max(norm(b), floatmin())
 
 _host(a) = Array(a)
 
-# Two ES charge-form steps (kinetic ions by the moment predictor, FullDK electrons, GMRES stage solves with a reused
-# preconditioner, Anderson, merged free streaming): the potential and the ion f.
+# Two ES charge-form steps in 3x3v (kinetic ions by the moment predictor, FullDK electrons with T_e(x1) and both filters, GMRES
+# stage solves with a reused preconditioner, merged free streaming): the potential, the ion f and the electron F.
 function _backend_es_steps()
-    L, Nx, Ny, Nv, vm, μ = 40.0, 16, 8, 12, 6.0, 1 / 3670
+    L, N, Nv, vm = (40.0, 40.0, 300.0), (8, 6, 4), 10, 6.0
     grid = bslLD.Grid(
-        [0.0, 0.0, -vm, -vm, -vm],
-        [L, L, vm, vm, vm],
-        [Nx, Ny, Nv, Nv, Nv],
-        2,
+        [zeros(3); fill(-vm, 3)],
+        [L...; fill(vm, 3)],
+        [N...; fill(Nv, 3)],
+        3,
         1.0,
         3,
     )
-    x, y, v = collect(grid.xaxes[1]), collect(grid.xaxes[2]), collect(grid.vaxes[1])
+    x, y, z = collect.(grid.xaxes)
+    v = collect(grid.vaxes[1])
     M = exp.(-v .^ 2 ./ 2)
-    M ./= sum(M) * grid.delta[3]
+    M ./= sum(M) * grid.delta[4]
     f = [
-        exp(0.2 * sin(2π * (x[i] + v[b]) / L)) * M[a] * M[b] * M[c] for
-        i = 1:Nx, j = 1:Ny, a in eachindex(v), b in eachindex(v), c in eachindex(v)
+        exp(0.2 * sin(2π * (x1 + b) / L[1])) * Ma * Mb * Mc for
+        x1 in x, _ in y, _ in z, Ma in M, (b, Mb) in zip(v, M), Mc in M
     ]
     ions = bslLD.Species(bslLD.Kinetic(grid); q = 1.0, m = 1.0)
     ions.data .= bslLD.backend_array(f)
-    ni = bslLD.compute_density(ions.dist, grid).data
     ne =
-        _host(ni) .*
-        [1 + 1e-3 * cos(2π * y[j] / L + 0.3) * sin(4π * x[i] / L) for i = 1:Nx, j = 1:Ny]
+        _host(bslLD.compute_density(ions.dist, grid).data) .* [
+            1 +
+            1e-5 *
+            cos(2π * y2 / L[2] + 0.3) *
+            sin(2π * x1 / L[1]) *
+            (1 + 0.5cos(2π * z3 / L[3])) for x1 in x, y2 in y, z3 in z
+        ]
     el = bslLD.Species(
-        bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Padded());
+        bslLD.FullDK(
+            grid,
+            bslLD.backend_array(ne);
+            T_e = x1 -> 1 + 0.2cos(2π * x1 / L[1]),
+            Nv = 15,
+            vfilter = (36, 36),
+            kyfilter = (0.5, 0.3, 2),
+        );
         q = -1.0,
-        m = μ,
+        m = 1 / 3670,
     )
-    solver = bslLD.ESChargeForm(;
-        rtol = 1e-10,
-        precondition_every = 2,
-        anderson = 1,
-        moment_chunks = 3,
-    )
+    solver = bslLD.ESChargeForm(; rtol = 1e-10, precondition_every = 2)
     sol = bslLD.init_fields((ions, el), grid, solver)
-    simTime = bslLD.SimulationTime(0.25, 0.5)
+    simTime = bslLD.SimulationTime(0.05, 0.1)
     while bslLD.continue_advection(simTime)
         bslLD.step_es_charge_form!(
             (ions, el),
@@ -83,7 +90,7 @@ function _backend_es_steps()
             solver,
             simTime;
             merge_free = true,          # the first step; the last one is never merged
-            damping_rate = 1.0,
+            damping_rate = 0.5,
         )
         bslLD.advance!(simTime, grid)
     end
@@ -121,7 +128,7 @@ function _backend_cases()
     sp = kinetic_species(grid)
     t1, t2 = bslLD._kinetic_time(sp, grid, 0.05, 0.7, 0.75, 0.5),
     bslLD._kinetic_time(sp, grid, 0.05, 0.9, 0.25, 0.5)
-    n = bslLD._fused_advect_x!(sp, grid, (t1, t2); density_after = 1)
+    n = bslLD._fused_advect_x!(sp, grid, (t1, t2))
     out["fused f"] = _host(sp.dist.data)
     out["fused density"] = _host(n)
     # Moments.

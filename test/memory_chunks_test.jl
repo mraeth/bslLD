@@ -47,15 +47,20 @@ include("fixtures.jl")
         @test !haskey(bslLD._plan_cache, sp.dist.data)
     end
 
-    @testset "ion moment pass in blocks of x points = all at once" begin
+    @testset "ion moment pass in blocks of x points = the plain sums" begin
         grid = first(kinetic_grids())
         sp = kinetic_species(grid)
-        mons = bslLD._ep_monomials(3)
-        ref = Array(bslLD._ep_moments_packed(sp, grid, 0.3, mons; chunks = 1))
-        for nc in (3, 8, 100)
-            out = Array(bslLD._ep_moments_packed(sp, grid, 0.3, mons; chunks = nc))
-            @test maximum(abs, out .- ref) < 1e-13 * maximum(abs, ref)
-        end
+        mons, phase = bslLD._ep_monomials(3), 0.3
+        f, w = Array(sp.dist.data), collect.(grid.vaxes)
+        nx = length(f) ÷ prod(length.(w))
+        @test nx > bslLD._EP_CHUNKS                         # several blocks
+        Ru = bslLD.R(grid.Bdir, -bslLD.gyro_angle(sp, phase))
+        u = [Ru * [a, b, c] for a in w[1], b in w[2], c in w[3]]
+        f2 = reshape(f, nx, :)
+        ref = reduce(hcat, [f2 * vec(map(q -> prod(q .^ α), u)) for α in mons])
+        ref .*= prod(grid.delta[(end-2):end])
+        out = Array(bslLD._ep_moments(sp, grid, phase, mons))
+        @test maximum(abs, out .- ref) < 1e-12 * maximum(abs, ref)
     end
 
     @testset "permuted-copy FFT fallback = direct plans (one buffer shared by all axes)" begin

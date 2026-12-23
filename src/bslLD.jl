@@ -2,7 +2,9 @@ module bslLD
 
 using AbstractFFTs, Adapt, FFTW, KernelAbstractions
 using Dierckx, Base.Threads, StaticArrays, ProgressMeter
-using Krylov, LinearOperators
+using Krylov
+using LinearAlgebra: I, norm
+import LinearAlgebra: mul!
 
 import PlasmaCore: advance!   # extended in time_stepping.jl
 using PlasmaCore:
