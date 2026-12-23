@@ -54,10 +54,15 @@ function first_description(nb_path)
 end
 
 # ── 4. README + examples table → index.md (single source of truth) ───────────
-cp(
-    joinpath(@__DIR__, "..", "README.md"),
+#    Links to files of the repository (LICENSE, AUTHORS.md) go to GitHub: Documenter only knows docs/src.
+readme = read(joinpath(@__DIR__, "..", "README.md"), String)
+write(
     joinpath(@__DIR__, "src", "index.md"),
-    force = true,
+    replace(
+        readme,
+        r"\]\((LICENSE|AUTHORS\.md)\)" =>
+            s"](https://github.com/mraeth/bslLD/blob/main/\1)",
+    ),
 )
 
 open(joinpath(@__DIR__, "src", "index.md"), "a") do io
