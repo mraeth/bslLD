@@ -152,6 +152,43 @@ end
         @test em.E === sol.E && all(==(grid.b0), em.B[3].data)
     end
 
+    @testset "merge_free: same run, f at t^{n+1} after an unmerged and after the last step" begin
+        function run(merge; dts = (0.05, 0.05), nmax = 4)
+            sp, grid, _ = es_setup()
+            solver = bslLD.ESChargeForm(; rtol = 1e-12, precondition_every = 1)
+            sol = bslLD.init_fields(sp, grid, solver)
+            simTime = bslLD.SimulationTime(dts[1], 0.2)
+            fs, pending = [], Bool[]
+            while bslLD.continue_advection(simTime) && simTime.step < nmax
+                simTime.dt = dts[min(simTime.step + 1, 2)]
+                bslLD.step_es_charge_form!(
+                    sp,
+                    sol,
+                    grid,
+                    solver,
+                    simTime;
+                    damping_rate = 1.0,
+                    merge_free = merge(simTime.step + 1),
+                )
+                bslLD.advance!(simTime, grid)
+                push!(fs, Array(sp[1].data))
+                push!(pending, !isempty(solver.fcache))
+            end
+            return fs, pending, Array(sol.phi.data)
+        end
+        rd(a, b) = maximum(abs, a .- b) / maximum(abs, b)
+        f0, p0, φ0 = run(_ -> false)
+        f1, p1, φ1 = run(!=(2))                                    # step 2 is an output step, step 4 the last
+        @test p0 == falses(4) && p1 == [true, false, true, false]
+        @test rd(f1[2], f0[2]) < 1e-12 && rd(f1[4], f0[4]) < 1e-12
+        @test rd(f1[1], f0[1]) > 1e-6                              # merged: f is ahead
+        @test rd(φ1, φ0) < 5e-6      # round-off of the density (1e-14) times 1/(c_p k²) ≈ 1.5e5
+        # dt changes after a merged step: the advance is undone
+        g0, _, _ = run(_ -> false; dts = (0.05, 0.03), nmax = 2)
+        g1, q1, _ = run(==(1); dts = (0.05, 0.03), nmax = 2)
+        @test q1 == [true, false] && rd(g1[2], g0[2]) < 1e-10
+    end
+
     @testset "stable far above the fast-wave limit" begin
         let
             sp, grid, sol = es_setup()

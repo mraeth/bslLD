@@ -9,7 +9,7 @@
 #   - memory: a complex buffer and cuFFT work area of one slice (1/n_last of f), not of f (a plan over all of f needed a
 #     work area the size of the data and ran out of memory at the case size, 450 × 56 × 4 × 33² × 17).
 # Several shifts compose into one, with the summed displacement (shifts commute exactly). That merges the X(dt/2) at the end
-# of a step with the X(dt/2) at the start of the next (`ESChargeForm(merge_free = true)`, es_charge_form.jl): one forward and
+# of a step with the X(dt/2) at the start of the next (`step_es_charge_form!(…; merge_free = true)`, es_charge_form.jl): one forward and
 # one inverse FFT for both, and the density between them (needed by the quasineutrality solve at t^{n+1}) is reduced over v
 # from the same forward transform, n̂(k) = Δv Σ_v f̂(k, v) Π_d exp(−i k_d s_d^{(1)}(v)), without writing f at t^{n+1}.
 #

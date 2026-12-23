@@ -71,7 +71,6 @@ function _backend_es_steps()
         rtol = 1e-10,
         precondition_every = 2,
         anderson = 1,
-        merge_free = true,
         moment_chunks = 3,
     )
     sol = bslLD.init_fields((ions, el), grid, solver)
@@ -83,11 +82,11 @@ function _backend_es_steps()
             grid,
             solver,
             simTime;
+            merge_free = true,          # the first step; the last one is never merged
             damping_rate = 1.0,
         )
         bslLD.advance!(simTime, grid)
     end
-    bslLD.es_sync_free!((ions, el), grid, solver)
     return Dict(
         "es φ" => _host(sol.phi.data),
         "es ion f" => _host(ions.dist.data),

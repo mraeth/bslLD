@@ -42,7 +42,7 @@
 """
     ESChargeForm(; background = nothing, variable_coefficients = true,
                  rtol = 1e-6, anderson = 0, ion_response = :moments, ion_moment_order = 5, precondition_every = 50, moment_chunks = 8,
-                 merge_free = false, adiabatic = nothing)
+                 adiabatic = nothing)
 
 Electrostatic quasineutral charge-form solve with the polarisation density of the single
 drift species and an x1-dependent profile. The E×B response of the drift species is part of the stage operator
@@ -63,11 +63,7 @@ for them) instead of the n̄ model; the preconditioner keeps the n̄ model. `pre
 and reuse them in between (cached in the solver; rebuilt when Δt, θ or the field size change); the same for the n̄
 polarisation preconditioner of the quasineutrality solve at the end of each step (`es_quasineutral_phi!`).
 `moment_chunks`: the moment pass of the ion predictor runs in that many blocks of x points (the same result, less memory).
-`merge_free`: kinetic species with periodic x skip the separate X(dt/2) at the end of a step; it is merged with the
-X(dt/2) at the start of the next step into one fused free streaming (advectorFused.jl), and their density at t^{n+1} for
-the quasineutrality solve is reduced from the same transform. Between steps their f is then already advanced by the next
-X(dt/2): call [`es_sync_free!`](@ref) before reading it (moments, output, checkpoints); the next step then starts normally.
-If the next step's Δt or phase differ from the ones assumed, it undoes the advance itself. `adiabatic = (n = n0, T = T)`
+`adiabatic = (n = n0, T = T)`
 (vectors along x1, host): Boltzmann ions of charge 1 that are not a species, n_i = n0 (1 − φ/T) with the whole φ (pure
 Boltzmann; e.g. the ions of an ETG model): their response enters the polarisation operator, P → P − diag(n0/T), and n0 the
 fixed charge. See [`step_es_charge_form!`](@ref).
@@ -81,7 +77,6 @@ struct ESChargeForm{BG}
     ion_moment_order::Int
     precondition_every::Int
     moment_chunks::Int                 # blocks of x points of the moment pass of the ion predictor
-    merge_free::Bool
     adiabatic::Any                     # nothing or (n = n0(x1), T = T(x1)): Boltzmann ions (host vectors)
     pcache::Base.RefValue{Any}         # (key, W, age) of the reused preconditioner
     qcache::Base.RefValue{Any}         # (key, W, age) of the reused quasineutrality preconditioner
@@ -98,7 +93,6 @@ function ESChargeForm(;
     ion_moment_order::Int = 5,
     precondition_every::Int = 50,
     moment_chunks::Int = 8,
-    merge_free::Bool = false,
     adiabatic = nothing,
 )
     ion_response in (:push, :moments) ||
@@ -128,7 +122,6 @@ function ESChargeForm(;
         ion_moment_order,
         precondition_every,
         moment_chunks,
-        merge_free,
         adiabatic,
         Ref{Any}(nothing),
         Ref{Any}(nothing),
@@ -917,7 +910,7 @@ end
 
 """
     step_es_charge_form!(species, sol, grid, solver::ESChargeForm, simTime; damping_rate = 0,
-                         corrections = 2, iters = nothing)
+                         corrections = 2, merge_free = false, iters = nothing)
 
 One electrostatic X–C–X step over dt = `simTime.dt` from the reference gyro-phase `simTime.phase`; `simTime` is not
 changed, advance it after the step with [`advance!(simTime, grid)`](@ref advance!). X(dt/2); stage potential φ^m from quasineutrality at t^{n+1} with
@@ -930,6 +923,12 @@ from quasineutrality of the new state (`sol.phi`, `sol.E`). `sol.phi` must hold 
 ([`init_fields`](@ref) before the first step). With `solver.variable_coefficients`, the GMRES
 iteration counts of the stage solves and of the final solve are pushed to `iters` if given. Returns φ^m
 (on the backend of `sol.phi`).
+
+`merge_free = true` saves time when f is not read after this step: the X(dt/2) at its end and the X(dt/2) at the start of
+the next step are done as one fused free streaming (advectorFused.jl; kinetic species, periodic x), so f of those species
+is left ahead by X(dt/2). `sol` and the drift species are at t^{n+1} in any case. Leave it `false` on steps followed by
+moments, output or a checkpoint. It has no effect on the last step of `simTime`. The next step must use the same `solver`,
+which knows that f is ahead; if its dt or phase differ from the ones assumed, it undoes the advance first.
 """
 function step_es_charge_form!(
     species,
@@ -939,9 +938,11 @@ function step_es_charge_form!(
     simTime::SimulationTime;
     damping_rate::Real = 0,
     corrections::Int = 2,
+    merge_free::Bool = false,
     iters = nothing,
 )
     dt, phase = simTime.dt, simTime.phase
+    merge = merge_free && !_last_step(simTime)
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
     g = _es_geometry(grid, sol.phi.data)
@@ -1018,7 +1019,7 @@ function step_es_charge_form!(
     E = es_field(φm, grid, g)
     charge = map(species) do sp
         _push_stage!(sp, E, ScalarField(φm), grid, dt; phase)
-        _free_merge!(sp, grid, solver, dt, phase)       # charge density at t^{n+1}, or nothing after a plain X(dt/2)
+        _free_end!(sp, grid, solver, dt, phase, merge)  # charge density at t^{n+1}, or nothing after a plain X(dt/2)
     end
     es_quasineutral_phi!(sol, species, grid, solver; phase, iters, charge)
     return φm
@@ -1035,10 +1036,13 @@ _can_merge(sp) = false
 _can_merge(sp::KineticSpecies) = true
 _free_key(sp) = objectid(sp.dist.data)                  # the fcache key of a species (its f)
 
-# End of a step: X(dt/2) at ¾ of this step and X(dt/2) at ¼ of the next (assumed: same dt, phase + Ω dt, as `_phase_end`)
+# Whether `continue_advection` ends the run after this step.
+_last_step(t::SimulationTime) = t.current_T + t.dt >= t.final_T || t.step + 1 >= t.nmax
+
+# End of a step, merged: X(dt/2) at ¾ of this step and X(dt/2) at ¼ of the next (assumed: same dt, phase + Ω dt, as `_phase_end`)
 # in one fused free streaming; returns the charge density after the first. Otherwise the plain X(dt/2), returning nothing.
-function _free_merge!(sp, grid, solver, dt, phase)
-    (solver.merge_free && _can_merge(sp)) ||
+function _free_end!(sp, grid, solver, dt, phase, merge)
+    (merge && _can_merge(sp)) ||
         (push_free!(sp, grid, dt, SecondHalf(); phase); return nothing)
     next = _phase_end(sp, grid, dt, phase)
     n = _fused_advect_x!(
@@ -1064,22 +1068,4 @@ function _free_applied_ahead!(sp, grid, solver, dt, phase)
     dt0 == dt && isapprox(ph0, phase; rtol = 1e-12, atol = 1e-12) && return true
     _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt0, ph0, 0.25, -0.5),))
     return false
-end
-
-"""
-    es_sync_free!(species, grid, solver::ESChargeForm)
-
-With `merge_free`, undo the X(dt/2) that the last step applied ahead to the kinetic species, so that their f is at the
-end of that step (t^{n+1}) for moments, output or checkpoints. The next step then does its first X(dt/2) itself. A no-op
-for species without a pending advance. Nyquist modes of x keep the factor cos² of the advance and undo (as two sweeps).
-"""
-function es_sync_free!(species, grid::Grid, solver::ESChargeForm)
-    for sp in species
-        _can_merge(sp) || continue
-        key = _free_key(sp)
-        haskey(solver.fcache, key) || continue
-        dt0, ph0 = pop!(solver.fcache, key)
-        _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt0, ph0, 0.25, -0.5),))
-    end
-    return species
 end

@@ -193,8 +193,10 @@ end
 - `ESChargeForm`, defaults = production values: `variable_coefficients = true` (nonlinear: the stage operator with n(x1, x2, x3),
   solved by GMRES from Krylov.jl on the device to `rtol = 1e-6`, preconditioned with the x1-averaged operators, rebuilt every
   `precondition_every = 50` steps; `false`: linear step with the x1-averaged operators), `anderson` depth (default 0),
-  `ion_response = :moments` with `ion_moment_order = 5` (the ion density from velocity moments; `:push`: trial push), `merge_free` (the free streamings of
-  two steps fused, `es_sync_free!` before reading f), `adiabatic = (n, T)` (Boltzmann ions), `background` (fixed charge).
+  `ion_response = :moments` with `ion_moment_order = 5` (the ion density from velocity moments; `:push`: trial push), `adiabatic = (n, T)` (Boltzmann ions), `background` (fixed charge).
+- `step_es_charge_form!(…; merge_free = true)` fuses the free streamings of this step and the next (faster) and leaves the ion f
+  half a free step ahead: use it only on steps after which f is not read (`merge_free = !output`). φ, E and the electrons are at
+  t^{n+1} in any case, and the last step of `simTime` is never merged.
 - Runs on the backend of the field arrays (CPU, CUDA, AMDGPU). Walls come with the point-mirror boundary (separate).
 
 ### Darwin / hybrid-kinetic (EM, low-frequency)
