@@ -154,7 +154,7 @@ function push_field!(sp::FullDKSpecies, E::VectorField, grid::Grid, dt::Real; ph
     md = getfield(sp, :model)
     pz = md.grid.Bdir
     pz <= length(md.grid.xaxes) || return sp      # E∥ = 0 without a parallel axis
-    advectV!(sp, md.grid, SimulationTime(dt, dt), E; vdirs = (pz,))
+    advectV!(sp, md.grid, SimulationTime(dt, dt), E; md.method, vdirs = (pz,))
     return sp
 end
 

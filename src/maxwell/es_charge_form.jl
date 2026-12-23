@@ -635,8 +635,7 @@ _es_exb(n, φ, g::_ESGeometry) =
 # The 3/2-padded E×B product {n, φ} of spatial arrays (the padded push of FullDK, exbBracketCart.jl): `P` is its block plan
 # for arrays of the shape of n.
 function _es_exb_pad(n, φ, P)
-    g1, g2 = _padded_gradient(φ, vec(P.k[1]), vec(P.k[2]), P.M)
-    return _exb_bracket_padded!(similar(n), n, g1, g2, P)
+    return _exb_bracket_padded!(similar(n), n, _padded_gradient(φ, P), P)
 end
 
 # A and P of the module header with the predictor densities n(x), as functions on real arrays (on the backend

@@ -46,7 +46,7 @@ end
 # C[d, dv] of one shift (`simTime`: phase and fraction of the step), as `_x_displacement` × dt × v_th.
 function _shift_coefficients(sp, grid::CartGrid, simTime::SimulationTime, vdirs)
     NX, NV = length(grid.xaxes), length(grid.vaxes)
-    rot = R(grid.Bdir, -electric_acceleration_scale(sp) * simTime.phase)
+    rot = R(grid.Bdir, -gyro_angle(sp, simTime.phase))
     τ = _effective_dt(simTime) * thermal_velocity(sp)
     return [τ * rot[d, vdirs[dv]] for d = 1:NX, dv = 1:NV]
 end

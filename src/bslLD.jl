@@ -4,6 +4,7 @@ using AbstractFFTs, Adapt, FFTW, KernelAbstractions
 using Dierckx, Base.Threads, StaticArrays, ProgressMeter
 using Krylov, LinearOperators
 
+import PlasmaCore: advance!   # extended in time_stepping.jl
 using PlasmaCore:
     # Backend infrastructure
     DEFAULT_BACKEND,
@@ -37,7 +38,6 @@ using PlasmaCore:
     outer_product,
     # Time
     SimulationTime,
-    advance!,
     continue_advection,
     elapsed_seconds,
     reset_timer!,
@@ -46,7 +46,6 @@ using PlasmaCore:
     index_1d_to_nd,
     index_combined_to_1d,
     index_1d_to_combined,
-    spectral_multiply_kernel!,
     # Fields
     TensorField,
     ScalarField,

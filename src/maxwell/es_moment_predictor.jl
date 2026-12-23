@@ -113,7 +113,7 @@ function _ep_moments_packed(
     NX, NV = length(grid.xaxes), length(grid.vaxes)
     NV == 3 && grid.Bdir == 3 ||
         throw(ArgumentError("the moment predictor needs three velocity axes and b̂ = x̂3"))
-    Ru = R(grid.Bdir, -electric_acceleration_scale(sp) * phase)
+    Ru = R(grid.Bdir, -gyro_angle(sp, phase))
     w = collect.(grid.vaxes)
     n1, n2, n3 = length.(w)
     U1 = [Ru[1, 1] * a + Ru[1, 2] * b for a in w[1], b in w[2]]
@@ -201,7 +201,7 @@ function _moment_predictor(
         Mall,
         size(sp.dist.data)[1:length(grid.xaxes)],
         mons,
-        R(grid.Bdir, -eas * (p¾ - p½)),
+        R(grid.Bdir, -gyro_angle(sp, p¾ - p½)),
         eas * dt,
         vth * dt / 2,
         xop,
