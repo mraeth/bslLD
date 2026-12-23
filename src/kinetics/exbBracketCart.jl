@@ -194,9 +194,10 @@ function _pad_plan_block(fdata, s, grid)
     M = _pad_length.(s[1:2])
     fh = similar(fdata, ComplexF64, s)
     d = similar(fdata, ComplexF64, (M..., s[3:end]...))
+    # collect: a lazy range would be copied to a GPU element by element, which is an error there
     k(i) = copyto!(
         similar(fdata, Float64, M[i]),
-        2π / (s[i] * grid.delta[i]) .* fftfreq(M[i], M[i]),
+        collect(2π / (s[i] * grid.delta[i]) .* fftfreq(M[i], M[i])),
     )
     plans(a) = (plan_fft!(a, 1:2), plan_ifft!(a, 1:2))
     return PaddedBracketPlan(fh, d, plans(fh), plans(d), _gradient_multiplier(k(1), k(2)))
