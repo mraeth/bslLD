@@ -5,31 +5,22 @@ include("../scripts/select_backend.jl")
 using HDF5
 
 function stepStrang!(f, grid, simTime)
-    phase_start = simTime.phase
-    Ω = grid.b0
 
     # K–V half-step at phase(t)
     rho = bslLD.compute_density(f, grid)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.AdiabaticSolver())
     bslLD.add_kappaT!(f, grid, simTime.dt * 0.5, 0.1, sol.E)
-    simTime.fraction_dt = 0.5
-    bslLD.advectV!(f, grid, simTime, sol.E)
+    bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 0, 1 / 2; at = 0), sol.E)
 
     # X full-step at phase(t + dt/2)
-    simTime.phase = phase_start + Ω * simTime.dt * 0.5
-    simTime.fraction_dt = 1.0
-    bslLD.advectX!(f, grid, simTime)
+    bslLD.advectX!(f, grid, bslLD.substep(simTime, grid, 0, 1))
 
     # V–K half-step at phase(t + dt)
-    simTime.phase = phase_start + Ω * simTime.dt
     rho = bslLD.compute_density(f, grid)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.AdiabaticSolver())
-    simTime.fraction_dt = 0.5
-    bslLD.advectV!(f, grid, simTime, sol.E)
+    bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 1 / 2, 1; at = 1), sol.E)
     bslLD.add_kappaT!(f, grid, simTime.dt * 0.5, 0.1, sol.E)
-    simTime.fraction_dt = 1.0
 
-    simTime.phase = phase_start
 
     diags!(bslLD.compute_density(f, grid), simTime)
 end
