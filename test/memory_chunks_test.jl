@@ -9,7 +9,9 @@ include("fixtures.jl")
     function sweep!(sp, grid, nx, nv = nx)
         t = kinetic_time()
         bslLD.advectV!(sp, grid, t, kinetic_E(grid); method = bslLD.Fourier(chunks = nv))
-        bslLD.advectX!(sp, grid, t; method = bslLD.Fourier(chunks = nx))
+        for d in eachindex(grid.xaxes)                      # by axis: all axes at once are one FFT, not sweeps
+            bslLD.advectX!(sp, grid, t, d; method = bslLD.Fourier(chunks = nx))
+        end
     end
 
     @testset "Fourier sweeps in chunks = all of f" begin
@@ -45,21 +47,6 @@ include("fixtures.jl")
         @test keys(buffers) == keys(held) && all(buffers[k] === held[k] for k in keys(held))
         bslLD.release_advection_buffers!(sp.dist)
         @test !haskey(bslLD._plan_cache, sp.dist.data)
-    end
-
-    @testset "ion moments of the predictor = the plain sums" begin
-        grid = first(kinetic_grids())
-        sp = kinetic_species(grid)
-        mons, phase = bslLD._ep_monomials(3), 0.3
-        f, w = Array(sp.dist.data), collect.(grid.vaxes)
-        nx = length(f) ÷ prod(length.(w))
-        Ru = bslLD.R(grid.Bdir, -bslLD.gyro_angle(sp, phase))
-        u = [Ru * [a, b, c] for a in w[1], b in w[2], c in w[3]]
-        f2 = reshape(f, nx, :)
-        ref = reduce(hcat, [f2 * vec(map(q -> prod(q .^ α), u)) for α in mons])
-        ref .*= prod(grid.delta[(end-2):end])
-        out = Array(bslLD._ep_moments(sp, grid, phase, mons))
-        @test maximum(abs, out .- ref) < 1e-12 * maximum(abs, ref)
     end
 
     @testset "permuted-copy FFT fallback = direct plans (one buffer shared by all axes)" begin

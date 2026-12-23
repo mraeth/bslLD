@@ -52,7 +52,7 @@ function _ep_moments(sp::KineticSpecies, grid::Grid, phase, mons)
 end
 
 """
-    _moment_predictor(sp, grid, dt, phase, order, cache = Dict())
+    _moment_predictor(sp, grid, simTime, order, cache = Dict())
 
 Predictor of the density of the kinetic species `sp` (holding f^* after X(dt/2)) after C X(dt/2), from its moments up
 to `order`; see [`_predict_density`](@ref). `cache` keeps the tables that do not depend on the step.
@@ -60,14 +60,14 @@ to `order`; see [`_predict_density`](@ref). `cache` keeps the tables that do not
 function _moment_predictor(
     sp::KineticSpecies,
     grid::Grid,
-    dt,
-    phase,
+    simTime::SimulationTime,
     order::Integer,
     cache = Dict(),
 )
     f = sp.dist.data
-    p½ = _phase_half(sp, grid, dt, phase)
-    p¾ = _kinetic_time(sp, grid, dt, phase, 0.75, 0.5).phase
+    dt = simTime.dt
+    p½ = substep(simTime, grid, 0, 1).phase             # of the kick
+    p¾ = substep(simTime, grid, 1 / 2, 1).phase         # of the second X(dt/2)
     vτ = thermal_velocity(sp) * dt / 2
     key = (:moment_tables, typeof(f), size(f), Tuple(grid.delta), order, vτ)
     return _MomentPredictor(
@@ -79,9 +79,9 @@ function _moment_predictor(
 end
 
 # The predictor of the species, or nothing (trial push).
-_moment_predictor(sp, grid, dt, phase, solver::ESChargeForm) =
+_moment_predictor(sp, grid, simTime, solver::ESChargeForm) =
     solver.ion_response === :moments && sp isa KineticSpecies ?
-    _moment_predictor(sp, grid, dt, phase, solver.ion_moment_order, solver.cache) : nothing
+    _moment_predictor(sp, grid, simTime, solver.ion_moment_order, solver.cache) : nothing
 
 # The constant tables, on the backend of f:
 #   ptr, js, cs, g   the kick M**_k = Σ_n c_n d^γ_n M_{j_n}: per monomial k the terms ptr[k] … ptr[k+1] − 1 with the source

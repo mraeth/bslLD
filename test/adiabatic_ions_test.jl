@@ -23,10 +23,6 @@ end
 
 adi_el(grid, ne) =
     bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 16); q = -1.0, m = 1 / 3670)
-adi_sol(sz) = (
-    z3() = bslLD.VectorField([bslLD.ScalarField(zeros(sz)) for _ = 1:3]);
-    bslLD.FieldSolution(z3(), z3())
-)
 
 @testset "Boltzmann ions (ESChargeForm adiabatic)" begin
     @testset "final quasineutrality solve" begin
@@ -37,8 +33,7 @@ adi_sol(sz) = (
             rtol = 1e-13,
             precondition_every = 1,
         )
-        sol = adi_sol(size(ne))
-        bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
+        sol = bslLD.init_fields((el,), grid, solver)
         φ = sol.phi.data
         g = bslLD._es_geometry(grid, φ, solver)
         cp = el.m / grid.b0^2
@@ -49,17 +44,8 @@ adi_sol(sz) = (
         # dominated by the Boltzmann term: φ ≈ T (n0 − n_e)/n0 up to the tiny electron polarisation (m_e k⊥² ≲ 1e-3)
         @test maximum(abs, φ .- bslLD._es_project(T .* ρ ./ n0, g)) / maximum(abs, φ) < 2e-2
         # without `adiabatic` the solve is the old one (polarisation only): φ much larger, different
-        sol0 = adi_sol(size(ne))
-        bslLD.es_quasineutral_phi!(
-            sol0,
-            (el,),
-            grid,
-            bslLD.ESChargeForm(;
-                background = n0 .* ones(size(ne)),
-                rtol = 1e-13,
-                precondition_every = 1,
-            ),
-        )
+        fixed = bslLD.ESChargeForm(; background = n0 .* ones(size(ne)), rtol = 1e-13)
+        sol0 = bslLD.init_fields((el,), grid, fixed)
         @test maximum(abs, sol0.phi.data) > 100 * maximum(abs, φ)
     end
     @testset "k⊥ = 0: the Boltzmann ions respond, φ = T (n0 − n_e)/n0" begin
@@ -86,7 +72,7 @@ adi_sol(sz) = (
         solver =
             bslLD.ESChargeForm(; adiabatic = (n = n0, T = T), background = bg, rtol = 1e-9)
         it = Int[]
-        sol = adi_sol(size(ne0))
+        sol = bslLD.init_fields((el,), grid, solver)
         bslLD.es_quasineutral_phi!(sol, (el,), grid, solver; iters = it)
         @test it == [1]
     end
@@ -94,30 +80,27 @@ adi_sol(sz) = (
         grid, n0, T, ne = adi_setup(; ε = 1e-3)
         dt, κ = 0.05, 0.5
         θ = 1 / 2 + κ * dt
-        let
-            el = adi_el(grid, ne)
-            solver = bslLD.ESChargeForm(;
-                adiabatic = (n = n0, T = T),
-                rtol = 1e-13,
-                precondition_every = 1,
+        el = adi_el(grid, ne)
+        solver = bslLD.ESChargeForm(;
+            adiabatic = (n = n0, T = T),
+            rtol = 1e-13,
+            precondition_every = 1,
+        )
+        sol = bslLD.init_fields((el,), grid, solver)
+        for n = 1:3
+            φn = copy(sol.phi.data)
+            φm = bslLD.step_es_charge_form!(
+                (el,),
+                sol,
+                grid,
+                solver,
+                bslLD.SimulationTime(dt, dt; phase = (n - 1) * dt);
+                damping_rate = κ,
+                corrections = 12,
             )
-            sol = adi_sol(size(ne))
-            bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
-            for n = 1:3
-                φn = copy(sol.phi.data)
-                φm = bslLD.step_es_charge_form!(
-                    (el,),
-                    sol,
-                    grid,
-                    solver,
-                    bslLD.SimulationTime(dt, dt; phase = (n - 1) * dt);
-                    damping_rate = κ,
-                    corrections = 12,
-                )
-                φrel = (φm .- (1 - θ) .* φn) ./ θ
-                @test all(isfinite, sol.phi.data)
-                @test maximum(abs, sol.phi.data .- φrel) / maximum(abs, sol.phi.data) < 1e-7
-            end
+            φrel = (φm .- (1 - θ) .* φn) ./ θ
+            @test all(isfinite, sol.phi.data)
+            @test maximum(abs, sol.phi.data .- φrel) / maximum(abs, sol.phi.data) < 1e-7
         end
     end
 end

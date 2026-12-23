@@ -1,3 +1,4 @@
+include("fixtures.jl")
 # Moment predictor of the ES stage solve (ESChargeForm(ion_response = :moments), es_moment_predictor.jl): kick formula,
 # streaming series and one step against the trial push (periodic x1, Fourier ions).
 
@@ -28,17 +29,18 @@ function ep_ions(; Nx = 8, Ny = 4, Nv = 32, vm = 8.0, L = 20.0, m = 1.0, q = 1.0
 end
 
 @testset "moment predictor (ion_response = :moments)" begin
+    step(dt, phase) = bslLD.SimulationTime(dt, dt; phase)
     @testset "kick moments (1) = moments of the kicked f" begin
         for (m, q) in ((1.0, 1.0), (4.0, 2.0), (2.0, 1.0))
             grid, sp, φ = ep_ions(; m, q)
             g = bslLD._es_geometry(grid)
             dt, phase = 0.5, 0.3
-            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 0, 1 / 2; phase))
             E = bslLD.es_field(φ, grid, g)
-            P = bslLD._moment_predictor(sp, grid, dt, phase, 3)
+            P = bslLD._moment_predictor(sp, grid, step(dt, phase), 3)
             Mk = bslLD._ep_kicked(P, E)
-            bslLD.push_field!(sp, E, grid, dt; phase)
-            P2 = bslLD._moment_predictor(sp, grid, dt, phase, 3)
+            bslLD.advectV!(sp, grid, step_part(grid, dt, 0, 1; phase), E)
+            P2 = bslLD._moment_predictor(sp, grid, step(dt, phase), 3)
             err = maximum(axes(Mk, 2)) do j
                 c = maximum(abs, Mk[:, j] .- P.M[:, j])    # the change by the kick
                 c < 1e-14 ? 0.0 : maximum(abs, P2.M[:, j] .- Mk[:, j]) / c
@@ -53,15 +55,22 @@ end
             grid, sp, φ = ep_ions(; Nx = 16, m, q)
             g = bslLD._es_geometry(grid)
             phase = 0.3
-            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 0, 1 / 2; phase))
             saved = bslLD.save_state(sp)
             E, E0 = bslLD.es_field(φ, grid, g), bslLD.es_field(zero(φ), grid, g)
             push(E_, φ_) =
-                bslLD._es_trial_rho((sp,), (nothing,), (saved,), φ_, E_, grid, dt, phase) ./
-                q
+                bslLD._es_trial_rho(
+                    (sp,),
+                    (nothing,),
+                    (saved,),
+                    φ_,
+                    E_,
+                    grid,
+                    step(dt, phase),
+                ) ./ q
             n0 = push(E0, zero(φ))
             Δ = push(E, φ) .- n0
-            P = bslLD._moment_predictor(sp, grid, dt, phase, order)
+            P = bslLD._moment_predictor(sp, grid, step(dt, phase), order)
             p0 = bslLD._predict_density(P, E0)
             nonyq(a) = (
                 â = bslLD.fft(a);
@@ -97,17 +106,13 @@ end
                     i in eachindex(x), j in eachindex(y)
                 ]
             el = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4); q = -1.0, m = μ)
-            z3() = bslLD.VectorField([
-                bslLD.ScalarField(zeros(length(x), length(y))) for _ = 1:3
-            ])
-            sol = bslLD.FieldSolution(z3(), z3())
             solver = bslLD.ESChargeForm(;
                 ion_response = resp,
                 ion_moment_order = order,
                 rtol = 1e-10,
                 precondition_every = 1,
             )
-            bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)
+            sol = bslLD.init_fields((ions, el), grid, solver)
             bslLD.step_es_charge_form!(
                 (ions, el),
                 sol,
@@ -137,8 +142,8 @@ end
                 i in eachindex(x), j in eachindex(y)
             ]
             g = bslLD._es_geometry(grid)
-            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase)
-            P = bslLD._moment_predictor(sp, grid, dt, phase, 3)
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 0, 1 / 2; phase))
+            P = bslLD._moment_predictor(sp, grid, step(dt, phase), 3)
             pr(a) = bslLD._predict_density(P, bslLD.es_field(φ .+ a .* δφ, grid, g))
             fd = (8 .* (pr(ε) .- pr(-ε)) .- (pr(2ε) .- pr(-2ε))) ./ (12ε)
             J = bslLD._predict_density_jacobian(P, bslLD.es_field(φ, grid, g))

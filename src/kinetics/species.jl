@@ -1,17 +1,17 @@
 # A species is a mass m and charge q (ion units) plus a model: the model type carries the
 # equations of motion and owns the whole state (a distribution, or the moments a fluid evolves).
-# Methods dispatch on the model parameter, e.g. `push_free!(sp::Species{<:Any,<:Kinetic}, ...)`.
+# Methods dispatch on the model parameter, e.g. `advectX!(sp::Species{<:Any,<:Kinetic}, ...)`.
 # Fields of the model are reachable from the species (`sp.dist`, ...); the names `m`, `q`, `model` belong to
 # the species, reach a model field of that name by `sp.model.m`. `sp.data` is `sp.dist.data` for distribution models;
 # every `DistributionModel` must therefore have a field `dist` (all `DistSpecies` methods use `sp.dist`).
 #
 # What a model provides for the explicit-species time steps, and where it is defined (kinetic model). Pushes and
 # moments dispatch on the species (they use its m, q); the model decides only through its type parameter:
-#   push_free!, push_field!     field-free half step (FirstHalf/SecondHalf below) and field kick   kinetics/species_push.jl
+#   advectX!, advectV!          free streaming and field kick over a `substep`                     kinetics/advectorCart.jl
+#   advectExB!, apply_filters!  E×B push and filters of the drift species, nothing by default      maxwell/dk_full.jl
 #   moments_at                  charge density and current                                         kinetics/moments.jl
 #   response_class              coupling to a field solve (Magnetised, Drift)                      maxwell/species_coupling.jl
 #   save_state, restore_state!  trial-push protocol of the corrector steps                         time_stepping.jl
-#   phase_advance
 
 abstract type AbstractModel end
 # Models whose state is a distribution function on a phase-space grid.
@@ -52,8 +52,8 @@ Species
     Kinetic(dist; method = Fourier())
 
 Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with the gyration in
-the rotating frame of the advectors. `method`: the advection method of the species pushes (`push_free!`,
-`push_field!`), e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`. `Kinetic(grid)` allocates f = 0 on the
+the rotating frame of the advectors. `method`: the default method of `advectX!` and
+`advectV!`, e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`. `Kinetic(grid)` allocates f = 0 on the
 active backend, to be filled through the species: `sp.data .= backend_array(f)`.
 """
 struct Kinetic{DG<:DistributionGrid,MT} <: DistributionModel
@@ -98,11 +98,6 @@ gyro_frequency(s::Species, grid::Grid) = abs(s.q) / s.m * grid.b0
 # units; `simTime.phase`, the `phase` arguments). The velocity frame of a species is rotated by its own angle (q/m) φ.
 # φ must not be wrapped to 2π: (q/m) φ would jump for a q/m that is not an integer.
 @inline gyro_angle(s::Species, phase) = s.q / s.m * phase
-
-# The two field-free half steps of an X–C–X step: before and after the kick by the stage field.
-abstract type StepHalf end
-struct FirstHalf <: StepHalf end
-struct SecondHalf <: StepHalf end
 
 import PlasmaCore: backend_copy
 backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.method)

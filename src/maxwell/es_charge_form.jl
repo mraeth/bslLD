@@ -476,29 +476,29 @@ init_fields(
 
 # --- Step ----------------------------------------------------------------------------------------------------------------
 
-# C of one species at the stage field: kick, then E×B push. For FullDK the parallel kick is split in halves
+# C of one species at the stage field: the kick, and the E×B push of a drift species. For FullDK the parallel kick is split in halves
 # around the E×B push: the two do not commute for k_z ≠ 0 at finite amplitude (their commutator is the E×B
 # advection of E∥), and kick-then-push is first order in it.
-function _push_stage!(sp, E, φ, grid, dt; phase)
-    push_field!(sp, E, grid, dt; phase)
-    push_drift!(sp, φ, grid, dt)
+function _push_stage!(sp, E, φ, grid, simTime)
+    advectV!(sp, grid, substep(simTime, grid, 0, 1), E)
 end
-function _push_stage!(sp::FullDKSpecies, E, φ, grid, dt; phase)
-    push_field!(sp, E, grid, dt / 2; phase)
-    push_drift!(sp, φ, grid, dt)
-    push_field!(sp, E, grid, dt / 2; phase)
+function _push_stage!(sp::FullDKSpecies, E, φ, grid, simTime)
+    advectV!(sp, grid, substep(simTime, grid, 0, 1 / 2), E)
+    advectExB!(sp, grid, substep(simTime, grid, 0, 1), φ)
+    advectV!(sp, grid, substep(simTime, grid, 1 / 2, 1), E)
 end
 
 # Charge density after the stage at φ, E: per species from its moment predictor in `pred`, or by a trial push from `saved`.
-function _es_trial_rho(species, pred, saved, φ, E, grid, dt, phase)
+function _es_trial_rho(species, pred, saved, φ, E, grid, simTime)
     ρ = zero(φ)
     for (sp, p, s) in zip(species, pred, saved)
         if p !== nothing
             ρ .+= sp.q .* _predict_density(p, E)
             continue
         end
-        _push_stage!(sp, E, ScalarField(φ), grid, dt; phase)
-        push_free!(sp, grid, dt, SecondHalf(); phase)
+        _push_stage!(sp, E, ScalarField(φ), grid, simTime)
+        advectX!(sp, grid, substep(simTime, grid, 1 / 2, 1))
+        apply_filters!(sp, simTime.dt)
         ρ .+= _charge_density(sp, grid)
         restore_state!(sp, s)
     end
@@ -548,19 +548,19 @@ function step_es_charge_form!(
     merge_free::Bool = false,
     iters = nothing,
 )
-    dt, phase = simTime.dt, simTime.phase
+    dt = simTime.dt
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
     g = _es_geometry(grid, sol.phi.data, solver)
     ahead = pop!(solver.cache, :ahead, nothing)
-    foreach(sp -> _free_start!(sp, sol, grid, dt, phase, ahead), species)
+    foreach(sp -> _free_start!(sp, grid, simTime, ahead), species)
 
     φn = copy(sol.phi.data)
     W = _es_reuse!(solver, :stage, (dt, θ, size(φn)), solver.precondition_every) do
         ops = _es_operators(species, grid, solver, g, dt)
         _es_inverses(ops.A .+ ops.P ./ θ, g)
     end
-    pred = map(sp -> _moment_predictor(sp, grid, dt, phase, solver), species)
+    pred = map(sp -> _moment_predictor(sp, grid, simTime, solver), species)
     saved = map((sp, p) -> p === nothing ? save_state(sp) : nothing, species, pred)
     A, P = _es_full_operators(species, grid, solver, g, dt)
     Pφn = P(φn)
@@ -568,7 +568,7 @@ function step_es_charge_form!(
     for _ = 1:corrections
         E = es_field(φm, grid, g)
         ρ =
-            _es_trial_rho(species, pred, saved, φm, E, grid, dt, phase) .+
+            _es_trial_rho(species, pred, saved, φm, E, grid, simTime) .+
             _fixed_charge(solver, g)
         lin = map(pred) do p                 # a Newton step for the species with a moment predictor
             p === nothing && return nothing
@@ -584,10 +584,13 @@ function step_es_charge_form!(
     E = es_field(φm, grid, g)
     merge = merge_free && !_last_step(simTime)
     charge = map(species) do sp
-        _push_stage!(sp, E, ScalarField(φm), grid, dt; phase)
-        _free_end!(sp, grid, dt, phase, merge)
+        _push_stage!(sp, E, ScalarField(φm), grid, simTime)
+        _free_end!(sp, grid, simTime, merge)
     end
-    merge && (solver.cache[:ahead] = (dt, phase + grid.b0 * dt))
+    merge && (
+        solver.cache[:ahead] =
+            map(ab -> substep(simTime, grid, ab...), ((1, 3 / 2), (3 / 2, 1)))
+    )
     es_quasineutral_phi!(sol, species, grid, solver; iters, charge)
     return φm
 end
@@ -601,25 +604,28 @@ _can_merge(sp::KineticSpecies) = sp.method isa Fourier
 # Whether `continue_advection` ends the run after this step.
 _last_step(t::SimulationTime) = t.current_T + t.dt >= t.final_T || t.step + 1 >= t.nmax
 
-# X(dt/2) at the start of a step. If it was applied `ahead` = (dt, phase) at the end of the last one, there is nothing to do;
-# if that was for another dt or phase, it is undone first.
-function _free_start!(sp, sol, grid, dt, phase, ahead)
+# X(dt/2) at the start of a step. `ahead`: nothing, or this streaming as it was applied at the end of the last step, and its
+# undo. If it was for another dt or phase, it is undone first.
+function _free_start!(sp, grid, simTime, ahead)
+    t = substep(simTime, grid, 0, 1 / 2)
     if ahead !== nothing && _can_merge(sp)
-        dt0, phase0 = ahead
-        dt0 == dt && isapprox(phase0, phase; rtol = 1e-12, atol = 1e-12) && return sp
-        _fused_advect_x!(sp, grid, (_kinetic_time(sp, grid, dt0, phase0, 0.25, -0.5),))
+        done, undo = ahead
+        done.dt == t.dt &&
+            isapprox(done.phase, t.phase; rtol = 1e-12, atol = 1e-12) &&
+            return nothing
+        advectX!(sp, grid, undo)
     end
-    return push_free!(sp, grid, dt, FirstHalf(); phase, B = sol.B)
+    return advectX!(sp, grid, t)
 end
 
 # X(dt/2) at the end of a step, with `merge` fused with the one at the start of the next (same dt). Returns the charge
 # density at t^{n+1}.
-function _free_end!(sp, grid, dt, phase, merge)
+function _free_end!(sp, grid, simTime, merge)
+    t = substep(simTime, grid, 1 / 2, 1)
     if merge && _can_merge(sp)
-        this = _kinetic_time(sp, grid, dt, phase, 0.75, 0.5)
-        next = _kinetic_time(sp, grid, dt, _phase_end(sp, grid, dt, phase), 0.25, 0.5)
-        return sp.q .* _fused_advect_x!(sp, grid, (this, next))
+        return sp.q .* _fused_advect_x!(sp, grid, (t, substep(simTime, grid, 1, 3 / 2)))
     end
-    push_free!(sp, grid, dt, SecondHalf(); phase)
+    advectX!(sp, grid, t)
+    apply_filters!(sp, simTime.dt)
     return _charge_density(sp, grid)
 end

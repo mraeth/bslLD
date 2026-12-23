@@ -118,7 +118,6 @@ include("kinetics/advectorPolar.jl")
 include("kinetics/initialization.jl")
 include("kinetics/moments.jl")
 include("kinetics/moment_response.jl")
-include("kinetics/species_push.jl")
 # Workspaces of the field solvers, keyed by (solver tag, shape, eltype, spacing, ...).
 const _solver_workspace_cache = Dict{Any,Any}()
 const _solver_workspace_cache_lock = ReentrantLock()

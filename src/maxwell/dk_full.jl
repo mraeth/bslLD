@@ -6,8 +6,8 @@
 #
 #   ∂t F + u_E·∇F + v ∂∥F + (q/√m) E∥ ∂_v F = 0,   u_E = E×b̂/b0 = b̂×∇φ/b0.
 #
-# Free part (`push_free!`): parallel streaming (`advectX!` along Bdir, `vdirs = (Bdir,)`). Field part:
-# the parallel kick (`push_field!`, `advectV!`) and the E×B advection (`push_drift!`) of the spectral
+# Free part (`advectX!`): parallel streaming. Field part:
+# the parallel kick (`advectV!`) and the E×B advection (`advectExB!`) of the spectral
 # bracket with φ frozen over the step, by classical RK4 (`exb_rk4!`; stable for k_max|u_E|Δt ≤ 2.8; at linear order about an
 # x-dependent F the same as one Euler step), with the 3/2-padded bracket. In the charge-form step the
 # kick is applied in halves around the E×B push (`_push_stage!`), second order in their commutator.
@@ -109,28 +109,41 @@ end
 
 const FullDKSpecies = Species{<:AbstractFloat,<:FullDK}
 
-function push_free!(
+# A model without a parallel axis has k∥ = 0: no streaming and no kick.
+_has_parallel(md::FullDK) = md.grid.Bdir <= length(md.grid.xaxes)
+
+# Parallel streaming and parallel kick. The gyro-phase of `simTime` has no effect along b̂.
+function advectX!(sp::FullDKSpecies, grid::CartGrid, simTime::SimulationTime)
+    md, pz = getfield(sp, :model), grid.Bdir
+    _has_parallel(md) &&
+        _advect_x!(sp, md.grid, simTime, pz:pz, md.method, Periodic(), (pz,))
+    return nothing
+end
+function advectV!(
     sp::FullDKSpecies,
-    grid::Grid,
-    dt::Real,
-    half::StepHalf;
-    phase = 0,
-    B = nothing,
+    grid::CartGrid,
+    simTime::SimulationTime,
+    E::VectorField,
 )
+    md, pz = getfield(sp, :model), grid.Bdir
+    _has_parallel(md) &&
+        _advect_v!(sp, md.grid, simTime, E, 1:1, md.method, Periodic(), (pz,))
+    return nothing
+end
+
+"""
+    apply_filters!(sp, dt)
+
+The filters of a species for one step of length `dt`, once per step after the last streaming: `vfilter` and `kyfilter` of
+[`FullDK`](@ref); nothing for other species.
+"""
+apply_filters!(sp, dt) = nothing
+function apply_filters!(sp::FullDKSpecies, dt)
     md = getfield(sp, :model)
-    pz = md.grid.Bdir
-    if pz <= length(md.grid.xaxes)                 # no parallel axis: k∥ = 0, no streaming
-        t = SimulationTime(dt, dt)
-        t.fraction_dt = 0.5
-        advectX!(sp, md.grid, t, pz; method = md.method, vdirs = (pz,))
-        half isa SecondHalf &&
-            md.vmask !== nothing &&
-            _filter!(md.dist.data, md.vmask, ndims(md.dist.data):ndims(md.dist.data))
-    end
-    half isa SecondHalf &&
-        md.kyrate !== nothing &&
-        _filter!(md.dist.data, exp.(-dt .* md.kyrate), 1:2)
-    return sp
+    F = md.dist.data
+    md.vmask !== nothing && _has_parallel(md) && _filter!(F, md.vmask, ndims(F):ndims(F))
+    md.kyrate !== nothing && _filter!(F, exp.(-dt .* md.kyrate), 1:2)
+    return nothing
 end
 
 # F ← F times the factors σ on its Fourier modes along `dims` (σ of k_y uses the dims 1:2, which rocFFT can batch, unlike 2:2).
@@ -139,25 +152,17 @@ function _filter!(f, σ, dims)
     return f
 end
 
-function push_field!(sp::FullDKSpecies, E::VectorField, grid::Grid, dt::Real; phase = 0)
-    md = getfield(sp, :model)
-    pz = md.grid.Bdir
-    pz <= length(md.grid.xaxes) || return sp      # E∥ = 0 without a parallel axis
-    advectV!(sp, md.grid, SimulationTime(dt, dt), E; md.method, vdirs = (pz,))
-    return sp
-end
-
 """
-    push_drift!(sp, φ::ScalarField, grid, dt)
+    advectExB!(sp, grid, simTime, φ::ScalarField)
 
-E×B advection of a drift species by the potential `φ` over `dt` (no-op for other species).
+E×B advection of a drift species by the frozen potential `φ`, over `simTime.fraction_dt * simTime.dt` (nothing for other
+species).
 """
-push_drift!(sp, φ::ScalarField, grid::Grid, dt::Real) = sp
-
-function push_drift!(sp::FullDKSpecies, φ::ScalarField, grid::Grid, dt::Real)
+advectExB!(sp, grid::Grid, simTime::SimulationTime, φ::ScalarField) = nothing
+function advectExB!(sp::FullDKSpecies, grid::Grid, simTime::SimulationTime, φ::ScalarField)
     md = getfield(sp, :model)
-    exb_rk4!(md.dist, φ, md.grid, dt; md.dealias)
-    return sp
+    exb_rk4!(md.dist, φ, md.grid, _effective_dt(simTime); md.dealias)
+    return nothing
 end
 
 # Charge density q ∫F and the parallel current q (1/√m) ∫v F at index Bdir.

@@ -116,7 +116,7 @@ function _backend_cases()
         method = bslLD.Fourier(chunks = nc)
         out["sweeps chunks=$nc Δf"] = change() do sp
             bslLD.advectV!(sp, grid, t, E; method)
-            bslLD.advectX!(sp, grid, t; method)
+            foreach(d -> bslLD.advectX!(sp, grid, t, d; method), 1:3)
         end
     end
     # E×B RK4 push, collocation and padded (in chunks).
@@ -126,8 +126,7 @@ function _backend_cases()
     end
     # Fused free streaming: a merged pair of shifts and the density after the first.
     sp = kinetic_species(grid)
-    t1, t2 = bslLD._kinetic_time(sp, grid, 0.05, 0.7, 0.75, 0.5),
-    bslLD._kinetic_time(sp, grid, 0.05, 0.9, 0.25, 0.5)
+    t1, t2 = bslLD.substep(t, grid, 1 / 2, 1), bslLD.substep(t, grid, 1, 3 / 2)
     n = bslLD._fused_advect_x!(sp, grid, (t1, t2))
     out["fused f"] = _host(sp.dist.data)
     out["fused density"] = _host(n)

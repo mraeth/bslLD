@@ -1114,21 +1114,40 @@ function _advect_v!(
     return nothing
 end
 
+"""
+    advectX!(sp, grid, simTime; method = sp.method, boundary = Periodic(), vdirs)
+    advectX!(sp, grid, simTime, dir; …)
+    advectV!(sp, grid, simTime, E; method = sp.method, boundary = Periodic(), vdirs)
+    advectV!(sp, grid, simTime, E, dir; …)
+
+Streaming in x and kick by `E` in v, over `simTime.fraction_dt * simTime.dt` at the gyro-phase `simTime.phase`; the parts of a
+splitting step come from [`substep`](@ref) (`simTime` itself is the whole step at the phase of its start, first order with
+gyration). Without `dir` all axes are advected; for `Fourier` and periodic x this is one FFT over all x axes
+(advectorFused.jl), equal to the sweeps along each axis to round-off.
+"""
 advectX!(
     sp::DistSpecies,
     grid::CartGrid,
     simTime::SimulationTime;
-    method = Fourier(),
+    method = sp.method,
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-) = _advect_x!(sp, grid, simTime, 1:length(grid.xaxes), method, boundary, vdirs)
+) = _advect_all_x!(sp, grid, simTime, method, boundary, vdirs)
+
+_advect_all_x!(sp, grid, simTime, method, boundary, vdirs) =
+    _advect_x!(sp, grid, simTime, 1:length(grid.xaxes), method, boundary, vdirs)
+function _advect_all_x!(sp, grid, simTime, ::Fourier, ::Periodic, vdirs)
+    _check_vdirs(grid, vdirs)
+    _fused_advect_x!(sp, grid, (simTime,); vdirs)
+    return nothing
+end
 
 advectX!(
     sp::DistSpecies,
     grid::CartGrid,
     simTime::SimulationTime,
     dir::Int;
-    method = Fourier(),
+    method = sp.method,
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
 ) = _advect_x!(sp, grid, simTime, dir:dir, method, boundary, vdirs)
@@ -1138,7 +1157,7 @@ advectV!(
     grid::CartGrid,
     simTime::SimulationTime,
     e::VectorField;
-    method = Fourier(),
+    method = sp.method,
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
 ) = _advect_v!(sp, grid, simTime, e, 1:length(grid.vaxes), method, boundary, vdirs)
@@ -1149,7 +1168,7 @@ advectV!(
     simTime::SimulationTime,
     e::VectorField,
     dir::Int;
-    method = Fourier(),
+    method = sp.method,
     boundary = Periodic(),
     vdirs = _default_vdirs(grid),
 ) = _advect_v!(sp, grid, simTime, e, dir:dir, method, boundary, vdirs)

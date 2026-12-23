@@ -58,17 +58,25 @@ initFuncv(v) = exp(-v^2 / 2) / sqrt(2π)
 f = bslLD.Distribution(grid, 1e-4; initFuncv = initFuncv)
 
 while bslLD.continue_advection(simTime, true)
+    bslLD.advectX!(f, grid, bslLD.substep(simTime, grid, 0, 1 / 2))
     rho = bslLD.compute_density(f, grid)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.PoissonSolver())
-    bslLD.advectX!(f, grid, simTime)
-    bslLD.advectV!(f, grid, simTime, sol.E)
+    bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 0, 1), sol.E)
+    bslLD.advectX!(f, grid, bslLD.substep(simTime, grid, 1 / 2, 1))
     bslLD.advance!(simTime, grid)
 end
 ```
 
+`substep(simTime, grid, a, b; at = (a + b) / 2)` is the part from a·dt to b·dt of the step, with the reference gyro-phase at
+`at`·dt (default: the middle). Any splitting is written with it, for every species: the X–V–X step above uses the
+defaults; a V–X–V step kicks with the fields at its ends, so with `at = 0` and `at = 1`. `simTime` itself is not changed until
+`advance!`; passed directly to an advector it is the whole step at the phase of its start (first order with gyration).
+
 ### Interpolation method
 
-`advectX!`/`advectV!` take a `method` keyword:
+`advectX!`/`advectV!` take a `method` keyword, by default the `method` of the species (`Kinetic(grid; method)`). `advectX!`
+without a direction advects all x axes; with `Fourier` and periodic x that is one FFT over all of them, equal to the sweeps
+along each axis to round-off, faster, and with a buffer of one slice of `f`.
 
 - `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
   chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
@@ -273,10 +281,9 @@ bslLD/
 │   │   ├── moment_response.jl         # moment responses of a distribution
 │   │   ├── exbBracketCart.jl          # E×B bracket (Cartesian)
 │   │   ├── interpolation.jl           # arbitrary-order Lagrange weights (uniform grid)
-│   │   ├── species.jl                 # Species (mass, charge, model), Kinetic, FirstHalf/SecondHalf
-│   │   ├── species_push.jl            # push_free!, push_field! of a kinetic species
+│   │   ├── species.jl                 # Species (mass, charge, model), Kinetic
 │   │   ├── advectorCart.jl            # BSL advection (Cartesian, KernelAbstractions)
-│   │   ├── advectorFused.jl           # fused free streaming over all x axes (merge_free)
+│   │   ├── advectorFused.jl           # streaming over all x axes in one FFT (advectX! without a direction, merge_free)
 │   │   └── advectorPolar.jl           # BSL advection (polar coordinates)
 │   ├── maxwell/
 │   │   ├── differential_operators.jl  # spectral grad, curl, div
@@ -290,7 +297,7 @@ bslLD/
 │   │   ├── es_charge_form.jl          # ESChargeForm, step_es_charge_form!
 │   │   ├── es_moment_predictor.jl     # ion density from velocity moments (ion_response = :moments)
 │   │   └── species_coupling.jl        # response classes (Magnetised, Drift) of a species
-│   ├── time_stepping.jl               # save_state/restore_state!/phase_advance of the trial-push protocol
+│   ├── time_stepping.jl               # substep, advance!, save_state/restore_state!
 │   └── execution.jl                   # use_cpu!, use_cuda!, backend switching
 ├── examples/                          # Jupyter notebooks (landau_damping, ibw, em_cases, …)
 └── test/                              # Unit tests

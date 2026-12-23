@@ -1,7 +1,7 @@
 # Fused free streaming of a kinetic species along all x axes (Fourier, periodic x).
 #
 # The free streaming X(τ) shifts f along every x axis d by a displacement s_d(v) linear in v. The
-# per-axis sweeps (`advectX!`) do one complex 1D FFT pair per x axis. Here all x axes go through one batched real-to-complex
+# per-axis sweeps (`advectX!` with a direction) do one complex 1D FFT pair per x axis. Here all x axes go through one batched real-to-complex
 # FFT over the leading NX dimensions (the other v axes are the batch), one multiply by Π_d exp(−i k_d s_d(v)), and one
 # inverse, slice by slice along the last v axis (each slice is contiguous):
 #   - fewer passes over f, no strided inner-axis plans (and no permuted-copy buffer for them);
@@ -38,10 +38,10 @@ end
 
 # Phase tables of one shift, one per x axis, shaped to broadcast against (k_1, …, k_NX, v): `_phase_table` of the sweep on
 # the wavenumbers of the real-to-complex transform, its real part at the Nyquist index (the real factor of the sweep).
-function _fused_tables(sp, grid, simTime, plan, n1)
+function _fused_tables(sp, grid, simTime, plan, n1, vdirs)
     NX = length(grid.xaxes)
     return ntuple(NX) do d
-        T = _phase_table(_x_context(sp, grid, simTime, d, plan))
+        T = _phase_table(_x_context(sp, grid, simTime, d, plan, vdirs))
         N = size(T, 1)
         iseven(N) && (q = view(T, (N÷2+1):(N÷2+1), :); q .= real.(q))
         d == 1 && (T = T[1:n1, :])
@@ -50,20 +50,25 @@ function _fused_tables(sp, grid, simTime, plan, n1)
 end
 
 """
-    _fused_advect_x!(sp, grid, shifts) -> density or nothing
+    _fused_advect_x!(sp, grid, shifts; vdirs) -> density or nothing
 
-Free streaming of `sp` (periodic x) by one or two `shifts` (`SimulationTime`s: phase and fraction of the step, as for
-`advectX!`) with one forward and one inverse real-to-complex FFT over the x axes. With two shifts, returns the density
+Free streaming of `sp` (periodic x) by one or two `shifts` (`SimulationTime`s, see
+[`substep`](@ref)) with one forward and one inverse real-to-complex FFT over the x axes. With two shifts, returns the density
 between them (an x array, as `compute_density`), reduced from the same transform.
 """
-function _fused_advect_x!(sp::DistSpecies, grid::CartGrid, shifts)
+function _fused_advect_x!(
+    sp::DistSpecies,
+    grid::CartGrid,
+    shifts;
+    vdirs = _default_vdirs(grid),
+)
     f = sp.dist.data
     NX, ns = length(grid.xaxes), size(f)[end]
     plan = _get_plan(sp.dist, grid)
     fb = _fused_buffers(plan, sp.dist)
     b = reshape(fb.buf, size(fb.nhat)..., :)              # (k_1, …, k_NX, v nodes of the slice)
     nv = size(b)[end]
-    T = map(t -> _fused_tables(sp, grid, t, plan, size(b, 1)), Tuple(shifts))
+    T = map(t -> _fused_tables(sp, grid, t, plan, size(b, 1), vdirs), Tuple(shifts))
     scale = inv(eltype(f)(prod(size(f)[1:NX])))
     fill!(fb.nhat, 0)
     for i = 1:ns
