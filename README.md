@@ -62,7 +62,7 @@ while bslLD.continue_advection(simTime, true)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.PoissonSolver())
     bslLD.advectX!(f, grid, simTime)
     bslLD.advectV!(f, grid, simTime, sol.E)
-    bslLD.advance!(simTime)
+    bslLD.advance!(simTime, grid)
 end
 ```
 
@@ -185,6 +185,9 @@ rho    = bslLD.compute_density(f, grid)
 J_perp = bslLD.compute_current(f, grid, phase)
 Pi     = bslLD.compute_momentum_tensor(f, grid, phase)
 ```
+
+`phase` is the reference gyro-phase φ = b0 t of a particle with m = q = 1, one for all species: `simTime.phase`, advanced by
+`advance!(simTime, grid)`. A species of mass m and charge q rotates by (q/m) φ.
 
 A cold-ion fluid alternative (`ColdIonFluid`) is also provided for linear benchmarking without a kinetic distribution.
 

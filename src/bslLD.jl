@@ -3,6 +3,7 @@ module bslLD
 using AbstractFFTs, Adapt, FFTW, KernelAbstractions
 using Dierckx, Base.Threads, StaticArrays, ProgressMeter
 
+import PlasmaCore: advance!   # extended in time_stepping.jl
 using PlasmaCore:
     # Backend infrastructure
     DEFAULT_BACKEND,
@@ -36,7 +37,6 @@ using PlasmaCore:
     outer_product,
     # Time
     SimulationTime,
-    advance!,
     continue_advection,
     elapsed_seconds,
     reset_timer!,
