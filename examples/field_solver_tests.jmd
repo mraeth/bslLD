@@ -55,7 +55,7 @@ end
 
 function step!(f_i, sol, grid, simTime, solver)
     phase_start = simTime.phase
-    Ω  = bslLD.gyro_frequency(f_i, grid)
+    Ω  = grid.b0
     dt = simTime.dt
     Pi_zero = bslLD.zero_vectorfield3(grid)
 
@@ -85,7 +85,7 @@ function stepMidpoint!(f_i, sol, grid, simTime, solver;
                        field_solver=:midpoint, damping_rate=0.0,
                        picard_tol=1e-8, picard_maxiter=20)
     phase_start = simTime.phase
-    Ω = bslLD.gyro_frequency(f_i, grid)
+    Ω = grid.b0
     dt = simTime.dt
     theta = field_solver == :damped_midpoint ? 0.5 + damping_rate * dt : 0.5
     @assert 0.5 <= theta <= 1.0
@@ -185,7 +185,7 @@ function run_sim(β, μ, dt, Tmax, grid; stepper=step!, ε=1e-4, T=1.0, seed=42,
     diag = Diag()
     while bslLD.continue_advection(simTime, true)
         stepper(f_i, sol, grid, simTime, solver)
-        bslLD.advance!(simTime, bslLD.gyro_frequency(f_i, grid))
+        bslLD.advance!(simTime, grid)
         record!(diag, sol, bslLD.compute_density(f_i, grid), simTime)
     end
     return diag

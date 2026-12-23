@@ -85,7 +85,7 @@ include("fixtures.jl")
             args = phase === nothing ? (sp.dist, grid) : (sp, grid, phase)
             Rot =
                 phase === nothing ? [a == b ? 1.0 : 0.0 for a = 1:3, b = 1:3] :
-                bslLD.R(3, -bslLD.electric_acceleration_scale(sp) * phase)
+                bslLD.R(3, -bslLD.gyro_angle(sp, phase))
             Jc, Πc = bslLD.compute_current(args...), bslLD.compute_momentum_tensor(args...)
             for a = 1:3
                 ref = sum(Rot[a, c] .* J[c] for c = 1:3)

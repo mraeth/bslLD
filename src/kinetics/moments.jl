@@ -43,7 +43,7 @@ end
 
 # Gyro-phase rotation of the velocity moments of `sp`, and Rot · J component-wise on the arrays (a host matrix times a
 # VectorField indexes the device arrays by scalar).
-_moment_rotation(sp, grid, phase) = R(grid.Bdir, -electric_acceleration_scale(sp) * phase)
+_moment_rotation(sp, grid, phase) = R(grid.Bdir, -gyro_angle(sp, phase))
 
 function _rotated_current_arrays(sp, grid::CartGrid, phase::Real)
     J = _current_arrays(sp.dist, grid)
@@ -99,7 +99,7 @@ compute_current(sp::DistSpecies, grid) = compute_current(sp.dist, grid)
 compute_momentum_tensor(sp::DistSpecies, grid) = compute_momentum_tensor(sp.dist, grid)
 
 # Charge density q n and field-indexed current J (3 components, zero where there is no velocity axis) of a
-# kinetic species at gyro-phase `phase`: the physical current is q/√m times the velocity moment of f (velocities
+# kinetic species at the reference gyro-phase `phase`: the physical current is q/√m times the velocity moment of f (velocities
 # in units of 1/√m), rotated by the phase. The arrays stay where the distribution is (device arrays on a GPU);
 # collect them for host use.
 function moments_at(sp::KineticSpecies, grid::CartGrid, phase::Real)

@@ -83,6 +83,11 @@ Base.propertynames(sp::Species{<:Any,M}) where {M} = (
 @inline electric_acceleration_scale(s::Species) = s.q / sqrt(s.m)
 gyro_frequency(s::Species, grid::Grid) = abs(s.q) / s.m * grid.b0
 
+# There is one gyro-phase for all species, the reference phase φ = b0 t of a particle with m = q = 1 (normalised ion
+# units; `simTime.phase`, the `phase` arguments). The velocity frame of a species is rotated by its own angle (q/m) φ.
+# φ must not be wrapped to 2π: (q/m) φ would jump for a q/m that is not an integer.
+@inline gyro_angle(s::Species, phase) = s.q / s.m * phase
+
 # The two field-free half steps of an X–C–X step: before and after the kick by the stage field.
 abstract type StepHalf end
 struct FirstHalf <: StepHalf end

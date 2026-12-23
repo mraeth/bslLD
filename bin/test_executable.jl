@@ -38,6 +38,6 @@ end
 while bslLD.continue_advection(simTime)
     bslLD.reset_timer!(simTime)
     step!(f, grid, simTime)
-    bslLD.advance!(simTime, bslLD.gyro_frequency(f, grid))
+    bslLD.advance!(simTime, grid)
     print_progress(simTime)
 end
