@@ -58,17 +58,26 @@ initFuncv(v) = exp(-v^2 / 2) / sqrt(2π)
 f = bslLD.Distribution(grid, 1e-4; initFuncv = initFuncv)
 
 while bslLD.continue_advection(simTime, true)
+    bslLD.advectX!(f, grid, bslLD.substep(simTime, grid, 0, 1 / 2))
     rho = bslLD.compute_density(f, grid)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.PoissonSolver())
-    bslLD.advectX!(f, grid, simTime)
-    bslLD.advectV!(f, grid, simTime, sol.E)
+    bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 0, 1), sol.E)
+    bslLD.advectX!(f, grid, bslLD.substep(simTime, grid, 1 / 2, 1))
     bslLD.advance!(simTime, grid)
 end
 ```
 
+`substep(simTime, grid, a, b; at = (a + b) / 2)` is the part from a·dt to b·dt of the step, with the reference gyro-phase at
+`at`·dt (default: the middle). Any splitting is written with it, for every species on a Cartesian grid: the X–V–X step above
+uses the defaults; a V–X–V step that kicks with the fields at its ends takes `at = 0` and `at = 1` for the kicks. A `FullDK`
+species also needs `advectExB!` for its E×B push and `apply_filters!(sp, dt)` after the last streaming. `simTime` itself is not changed until
+`advance!`; passed directly to an advector it is the whole step at the phase of its start (first order with gyration).
+
 ### Interpolation method
 
-`advectX!`/`advectV!` take a `method` keyword:
+`advectX!`/`advectV!` take a `method` keyword, by default the `method` of the species (`Kinetic(grid; method)`). `advectX!`
+without a direction advects all x axes; with `Fourier` and two or more periodic x axes that is one FFT over all of them, equal
+to the sweeps along each axis to round-off, faster, and with a buffer of one slice of `f` (`chunks` has no effect there).
 
 - `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
   chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
@@ -167,6 +176,38 @@ sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.PoissonSolver())
 Ex  = sol.E[1]   # ScalarField
 ```
 
+### Electrostatic charge form (implicit E×B, periodic)
+
+`step_es_charge_form!(species, sol, grid, solver, simTime; damping_rate, corrections)` advances kinetic species and one
+drift-kinetic species by an X–C–X step with quasineutrality, including the polarisation density of the drift species,
+imposed at t^{n+1}. The E×B response of the drift species is in the stage operator (implicit), which removes the
+fast-wave limit on Δt. Fields are periodic in x and y (and z); x1 may carry an arbitrary profile n₀(x1).
+
+```julia
+el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, 3/2-padded
+ions = bslLD.Species(bslLD.Kinetic(grid; method = bslLD.Fourier(; chunks = 8)); q = 1.0, m = 1.0)   # f = 0; chunked sweeps: less memory
+ions.data .= bslLD.backend_array(f0)
+solver = bslLD.ESChargeForm()                                     # defaults: production values (see below)
+sol = bslLD.init_fields((ions, el), grid, solver)                 # φ, E from quasineutrality; B = b0 b̂
+simTime = bslLD.SimulationTime(dt, T)
+while bslLD.continue_advection(simTime)
+    bslLD.step_es_charge_form!((ions, el), sol, grid, solver, simTime; damping_rate = 0.5)   # θ = 1/2 + κΔt
+    bslLD.advance!(simTime, grid)                                 # t and the reference gyro-phase
+end
+```
+
+`init_fields(species, grid, solver; E, B)` also starts the electromagnetic solvers, from the given initial `E` and `B`.
+
+- `FullDK`: full-f drift-kinetic species on its own 1V grid (v∥ in units of 1/√m), x-dependent T_e, optional v∥ and k_y filters.
+- `ESChargeForm`, defaults = production values: the stage operator with n(x1, x2, x3) is solved by GMRES (Krylov.jl) on the
+  device to `rtol = 1e-6`, preconditioned with the x1-averaged operators, rebuilt every `precondition_every = 50` steps;
+  `ion_response = :moments` with `ion_moment_order = 5` (the ion density from velocity moments; `:push`: trial push),
+  `adiabatic = (n, T)` (Boltzmann ions), `background` (fixed charge).
+- `step_es_charge_form!(…; merge_free = true)` fuses the free streamings of this step and the next (faster) and leaves the ion f
+  half a free step ahead: use it only on steps after which f is not read (`merge_free = !output`). φ, E and the electrons are at
+  t^{n+1} in any case, and the last step of `simTime` is never merged. Only ions with the method `Fourier` are merged.
+- Runs on the backend of the field arrays (CPU, CUDA, AMDGPU). Walls come with the point-mirror boundary (separate).
+
 ### Darwin / hybrid-kinetic (EM, low-frequency)
 
 The Darwin model retains electromagnetic effects while filtering out light waves by neglecting the transverse displacement current. Two variants are provided for kinetic-ion / fluid-electron plasmas, parametrised by $\beta_i$ (ion plasma beta) and $\mu = m_e/m_i$ (mass ratio).
@@ -241,9 +282,9 @@ bslLD/
 │   │   ├── moment_response.jl         # moment responses of a distribution
 │   │   ├── exbBracketCart.jl          # E×B bracket (Cartesian)
 │   │   ├── interpolation.jl           # arbitrary-order Lagrange weights (uniform grid)
-│   │   ├── species.jl                 # Species (mass, charge, model), Kinetic, FirstHalf/SecondHalf
-│   │   ├── species_push.jl            # push_free!, push_field! of a kinetic species
+│   │   ├── species.jl                 # Species (mass, charge, model), Kinetic
 │   │   ├── advectorCart.jl            # BSL advection (Cartesian, KernelAbstractions)
+│   │   ├── advectorFused.jl           # streaming over all x axes in one FFT (advectX! without a direction, merge_free)
 │   │   └── advectorPolar.jl           # BSL advection (polar coordinates)
 │   ├── maxwell/
 │   │   ├── differential_operators.jl  # spectral grad, curl, div
@@ -253,8 +294,11 @@ bslLD/
 │   │   ├── solvers_vacuum.jl          # EMSolverVacuum, VacuumMaxwellParams
 │   │   ├── solvers_hybrid.jl          # EMSolverDKPol, EMSolverDKNoPol
 │   │   ├── cold_plasma.jl             # ColdIonFluid for linear EM benchmarks
+│   │   ├── dk_full.jl                 # FullDK: full-f drift-kinetic species
+│   │   ├── es_charge_form.jl          # ESChargeForm, step_es_charge_form!
+│   │   ├── es_moment_predictor.jl     # ion density from velocity moments (ion_response = :moments)
 │   │   └── species_coupling.jl        # response classes (Magnetised, Drift) of a species
-│   ├── time_stepping.jl               # save_state/restore_state!/phase_advance of the trial-push protocol
+│   ├── time_stepping.jl               # substep, advance!, save_state/restore_state!
 │   └── execution.jl                   # use_cpu!, use_cuda!, backend switching
 ├── examples/                          # Jupyter notebooks (landau_damping, ibw, em_cases, …)
 └── test/                              # Unit tests
@@ -273,6 +317,7 @@ bslLD/
 | `Dierckx.jl` | Spline interpolation for BSL back-tracing |
 | `StaticArrays.jl` | Fixed-size arrays in hot loops |
 | `ProgressMeter.jl` | Progress bars for long simulations |
+| `Krylov.jl` | GMRES of the charge-form stage solves (on the device) |
 
 **Optional / weak dependency:**
 

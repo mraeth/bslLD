@@ -2,6 +2,9 @@ module bslLD
 
 using AbstractFFTs, Adapt, FFTW, KernelAbstractions
 using Dierckx, Base.Threads, StaticArrays, ProgressMeter
+using Krylov
+using LinearAlgebra: BLAS, I, norm
+import LinearAlgebra: mul!
 
 import PlasmaCore: advance!   # extended in time_stepping.jl
 using PlasmaCore:
@@ -110,11 +113,11 @@ using PlasmaCore:
 include("kinetics/interpolation.jl")
 include("kinetics/species.jl")
 include("kinetics/advectorCart.jl")
+include("kinetics/advectorFused.jl")
 include("kinetics/advectorPolar.jl")
 include("kinetics/initialization.jl")
 include("kinetics/moments.jl")
 include("kinetics/moment_response.jl")
-include("kinetics/species_push.jl")
 # Workspaces of the field solvers, keyed by (solver tag, shape, eltype, spacing, ...).
 const _solver_workspace_cache = Dict{Any,Any}()
 const _solver_workspace_cache_lock = ReentrantLock()
@@ -126,6 +129,9 @@ include("maxwell/species_coupling.jl")
 include("maxwell/cold_plasma.jl")
 include("kinetics/exbBracketCart.jl")
 include("sources.jl")
+include("maxwell/dk_full.jl")
+include("maxwell/es_charge_form.jl")
+include("maxwell/es_moment_predictor.jl")
 include("time_stepping.jl")
 
 end # module bslLD

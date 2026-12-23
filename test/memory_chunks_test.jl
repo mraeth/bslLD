@@ -9,7 +9,9 @@ include("fixtures.jl")
     function sweep!(sp, grid, nx, nv = nx)
         t = kinetic_time()
         bslLD.advectV!(sp, grid, t, kinetic_E(grid); method = bslLD.Fourier(chunks = nv))
-        bslLD.advectX!(sp, grid, t; method = bslLD.Fourier(chunks = nx))
+        for d in eachindex(grid.xaxes)                      # by axis: all axes at once are one FFT, not sweeps
+            bslLD.advectX!(sp, grid, t, d; method = bslLD.Fourier(chunks = nx))
+        end
     end
 
     @testset "Fourier sweeps in chunks = all of f" begin

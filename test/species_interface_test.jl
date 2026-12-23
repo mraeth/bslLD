@@ -1,3 +1,4 @@
+include("fixtures.jl")
 using Test
 using bslLD
 
@@ -58,10 +59,10 @@ end
         for (m, q) in ((1.0, 1.0), (4.0, -2.0))
             vth = 1 / sqrt(m)
             # Free half step: the single Fourier mode of x streams by v_phys dt/2 = v vth dt/2, exactly.
-            for half in (bslLD.FirstHalf(), bslLD.SecondHalf())
+            for half in ((0, 1 / 2), (1 / 2, 1))
                 sp = make(; m, q)
                 f0 = copy(sp.dist.data)
-                bslLD.push_free!(sp, grid, dt, half; phase = 0.0)
+                bslLD.advectX!(sp, grid, step_part(grid, dt, half...))
                 ref = [
                     (1 + 0.1 * cos(x - vx * vth * dt / 2)) * gauss(vx) * gauss(vy) / 2pi for x in xa, vx in vxa, vy in vya
                 ]
@@ -76,7 +77,7 @@ end
                 bslLD.ScalarField(zeros(Nx)),
             ])
             sp = make(; m, q)
-            bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
+            bslLD.advectV!(sp, grid, step_part(grid, dt, 0, 1), E)
             a = q * E0 * dt / sqrt(m)
             ref = [
                 (1 + 0.1 * cos(x)) * gauss(vx - a) * gauss(vy) / 2pi for
@@ -104,9 +105,9 @@ end
         @test Ω ≈ 1
         xb, v1a, v2a = collect(gb.xaxes[1]), collect(gb.vaxes[1]), collect(gb.vaxes[2])
         # Free half steps: x → x − (dt/2)(v1 cos ψ + v2 sin ψ) at ψ = φ0 + ¼Ω dt (first), φ0 + ¾Ω dt (second).
-        for (half, frac) in ((bslLD.FirstHalf(), 0.25), (bslLD.SecondHalf(), 0.75))
+        for (half, frac) in (((0, 1 / 2), 0.25), ((1 / 2, 1), 0.75))
             sp = mkb()
-            bslLD.push_free!(sp, gb, dt, half; phase = φ0)
+            bslLD.advectX!(sp, gb, step_part(gb, dt, half...; phase = φ0))
             ψ = φ0 + frac * Ω * dt
             ref = [
                 (1 + 0.1 * cos(x - dt / 2 * (v1 * cos(ψ) + v2 * sin(ψ)))) *
@@ -124,7 +125,7 @@ end
             bslLD.ScalarField(zeros(Nx)),
         ])
         sp = mkb()
-        bslLD.push_field!(sp, E, gb, dt; phase = φ0)
+        bslLD.advectV!(sp, gb, step_part(gb, dt, 0, 1; phase = φ0), E)
         ψ = φ0 + 0.5 * Ω * dt
         a1, a2 = E0 * dt * cos(ψ), E0 * dt * sin(ψ)
         ref = [
@@ -161,9 +162,9 @@ end
                 bslLD.ScalarField(zeros(Nx)),
                 bslLD.ScalarField(zeros(Nx)),
             ])
-            bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase = 0.0)
-            bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
-            bslLD.push_free!(sp, grid, dt, bslLD.SecondHalf(); phase = 0.0)
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 0, 1 / 2))
+            bslLD.advectV!(sp, grid, step_part(grid, dt, 0, 1), E)
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 1 / 2, 1))
             ag = q * E0 * dt / sqrt(m)                  # velocity shift in grid units
             a_phys = q * E0 / m
             ref = [
@@ -173,6 +174,49 @@ end
             ]
             @test maximum(abs, sp.dist.data .- ref) < 1e-8
         end
+    end
+
+    @testset "Kinetic(grid): f = 0, filled through the species" begin
+        ref = make()
+        sp =
+            bslLD.Species(bslLD.Kinetic(grid; method = bslLD.Lagrange(4)); q = 1.0, m = 1.0)
+        @test typeof(sp.dist) == typeof(ref.dist) && size(sp.data) == size(ref.data)
+        @test all(iszero, sp.data) && sp.method == bslLD.Lagrange(4)
+        sp.data .= ref.data
+        @test bslLD.compute_density(sp, grid).data == bslLD.compute_density(ref, grid).data
+        polar = bslLD.Kinetic(
+            bslLD.Grid([0.0, 0.0, 0.0], [L, 4.0, 2pi], [Nx, 4, 8], 1; type = bslLD.Polar),
+        )
+        @test polar.dist isa bslLD.DistributionGridImpl{1,2,bslLD.Polar}
+    end
+
+    @testset "the method of Kinetic is the default of the advectors" begin
+        # Kinetic(dist; method): chunked Fourier sweeps give the same step to round-off, Lagrange(4) a different one;
+        # backend_copy keeps the method.
+        dt, E0 = 0.3, 0.4
+        E = bslLD.VectorField([
+            bslLD.ScalarField(fill(E0, Nx)),
+            bslLD.ScalarField(zeros(Nx)),
+            bslLD.ScalarField(zeros(Nx)),
+        ])
+        step(method) = begin
+            sp = bslLD.Species(
+                4.0,
+                -2.0,
+                bslLD.Kinetic(bslLD.backend_copy(make()).dist; method),
+            )
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 0, 1 / 2))
+            bslLD.advectV!(sp, grid, step_part(grid, dt, 0, 1), E)
+            bslLD.advectX!(sp, grid, step_part(grid, dt, 1 / 2, 1))
+            sp
+        end
+        ref, chunked, lag = step(bslLD.Fourier()),
+        step(bslLD.Fourier(; chunks = 4)),
+        step(bslLD.Lagrange(4))
+        @test maximum(abs, chunked.dist.data .- ref.dist.data) < 1e-13
+        @test maximum(abs, lag.dist.data .- ref.dist.data) > 1e-6
+        @test bslLD.backend_copy(chunked).method == bslLD.Fourier(; chunks = 4)
+        @test bslLD.Kinetic(ref.dist).method == bslLD.Fourier()
     end
 
     @testset "gyro-orbit limit (E = 0, b0 = 1), m = $m, q = $q: second order in dt" for (
@@ -218,9 +262,9 @@ end
             sp = mkg()
             for n = 1:N
                 ph = φ0 + (n - 1) * dt
-                bslLD.push_free!(sp, gb, dt, bslLD.FirstHalf(); phase = ph)
-                bslLD.push_field!(sp, E0f, gb, dt; phase = ph)
-                bslLD.push_free!(sp, gb, dt, bslLD.SecondHalf(); phase = ph)
+                bslLD.advectX!(sp, gb, step_part(gb, dt, 0, 1 / 2; phase = ph))
+                bslLD.advectV!(sp, gb, step_part(gb, dt, 0, 1; phase = ph), E0f)
+                bslLD.advectX!(sp, gb, step_part(gb, dt, 1 / 2, 1; phase = ph))
             end
             push!(errs, maximum(abs, sp.dist.data .- ref))
         end
@@ -246,11 +290,12 @@ end
         end
         dt = 0.3
         gb = bslLD.Grid([0.0, -vm, -vm], [L, vm, vm], [Nx, Nv, Nv], 1, 2.0, 3)
-        sp = make()
-        @test bslLD.phase_advance(sp, gb, dt) == 2.0 * dt      # b0 dt, whatever m and q
-        @test_throws MethodError bslLD.phase_advance(nothing, grid, dt)   # only species have a phase
         t = bslLD.SimulationTime(dt, 30.0)
         foreach(_ -> bslLD.advance!(t, gb), 1:100)
         @test t.phase ≈ 2.0 * 100dt                                       # not wrapped to 2π
+        p = bslLD.substep(t, gb, 1 / 2, 1)                                # phase at the middle, length dt/2
+        @test p.phase ≈ t.phase + 3 / 4 * 2.0 * dt && p.dt * p.fraction_dt ≈ dt / 2
+        @test bslLD.substep(t, gb, 1 / 2, 1; at = 1).phase ≈ t.phase + 2.0 * dt
+        @test t.fraction_dt == 1                                          # the step itself is unchanged
     end
 end

@@ -40,3 +40,7 @@ function kinetic_time()
     t.phase = 0.7
     return t
 end
+
+# The part a … b of one step dt that starts at the reference phase `phase` (`substep`).
+step_part(grid, dt, a, b; phase = 0.0) =
+    bslLD.substep(bslLD.SimulationTime(dt, dt; phase), grid, a, b)

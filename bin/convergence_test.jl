@@ -17,36 +17,24 @@ function stepLie!(f, grid, simTime)
 end
 
 function stepStrang!(f, grid, simTime)
-    phase_start = simTime.phase
-    Ω = grid.b0
-
     # V half-step at phase(t)
     sol = bslLD.solve_fields(
         bslLD.Moments(bslLD.compute_density(f, grid)),
         grid,
         bslLD.AdiabaticSolver(),
     )
-    simTime.fraction_dt = 0.5
-    bslLD.advectV!(f, grid, simTime, sol.E)
+    bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 0, 1 / 2; at = 0), sol.E)
 
     # X full-step at phase(t + dt/2)
-    simTime.phase = phase_start + Ω * simTime.dt * 0.5
-    simTime.fraction_dt = 1.0
-    bslLD.advectX!(f, grid, simTime)
+    bslLD.advectX!(f, grid, bslLD.substep(simTime, grid, 0, 1))
 
     # V half-step at phase(t + dt)
-    simTime.phase = phase_start + Ω * simTime.dt
     sol = bslLD.solve_fields(
         bslLD.Moments(bslLD.compute_density(f, grid)),
         grid,
         bslLD.AdiabaticSolver(),
     )
-    simTime.fraction_dt = 0.5
-    bslLD.advectV!(f, grid, simTime, sol.E)
-    simTime.fraction_dt = 1.0
-
-    # restore so advance!() applies the correct full-step increment
-    simTime.phase = phase_start
+    bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 1 / 2, 1; at = 1), sol.E)
 end
 
 function run_test(dt, grid, stepFunc)
