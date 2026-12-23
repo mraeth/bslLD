@@ -117,8 +117,7 @@ function ESChargeForm(;
             ),
         )
         all(>(0), adiabatic.T) || throw(ArgumentError("adiabatic: T must be positive"))
-        adiabatic =
-            (n = Float64.(collect(adiabatic.n)), T = Float64.(collect(adiabatic.T)))
+        adiabatic = (n = Float64.(collect(adiabatic.n)), T = Float64.(collect(adiabatic.T)))
     end
     return ESChargeForm{typeof(background)}(
         background,
@@ -771,6 +770,32 @@ function es_quasineutral_phi!(
     return sol
 end
 
+"""
+    init_fields(species, grid, solver::ESChargeForm; B = background_field(grid), phase = 0) -> FieldSolution
+    init_fields(species, grid, solver; E = zero_vectorfield3(grid), B = background_field(grid)) -> FieldSolution
+
+The fields at the start of a run, on the active backend. `ESChargeForm`: φ and E = −∇φ from quasineutrality of `species`
+([`es_quasineutral_phi!`](@ref)). Electromagnetic solvers (`EMSolverDKPol`, `EMSolverDKNoPol`, `EMSolverVacuum`): the given
+initial `E` and `B`; `species` is not used.
+"""
+function init_fields(
+    species,
+    grid::Grid,
+    solver::ESChargeForm;
+    B = background_field(grid),
+    phase = 0,
+)
+    sol = FieldSolution(zero_vectorfield3(grid), B)
+    return es_quasineutral_phi!(sol, species, grid, solver; phase)
+end
+init_fields(
+    species,
+    grid::Grid,
+    ::Union{EMSolverDKPol,EMSolverDKNoPol,EMSolverVacuum};
+    E = zero_vectorfield3(grid),
+    B = background_field(grid),
+) = FieldSolution(E, B)
+
 # C of one species at the stage field: kick, then E×B push. For FullDK the parallel kick is split in halves
 # around the E×B push: the two do not commute for k_z ≠ 0 at finite amplitude (their commutator is the E×B
 # advection of E∥), and kick-then-push is first order in it.
@@ -891,17 +916,18 @@ function _es_reused_preconditioner(species, grid, solver, g, dt, phase, θ, sz)
 end
 
 """
-    step_es_charge_form!(species, sol, grid, solver::ESChargeForm, dt; phase = 0, damping_rate = 0,
+    step_es_charge_form!(species, sol, grid, solver::ESChargeForm, simTime; damping_rate = 0,
                          corrections = 2, iters = nothing)
 
-One electrostatic X–C–X step: X(dt/2); stage potential φ^m from quasineutrality at t^{n+1} with
+One electrostatic X–C–X step over dt = `simTime.dt` from the reference gyro-phase `simTime.phase`; `simTime` is not
+changed, advance it after the step with [`advance!(simTime, grid)`](@ref advance!). X(dt/2); stage potential φ^m from quasineutrality at t^{n+1} with
 φ^m = θφ^{n+1} + (1 − θ)φ^n, θ = 1/2 + κ dt (`damping_rate` κ), from `corrections` trial pushes (the
 first at φ^p = φ^n; with `solver.ion_response = :moments` the kinetic species are predicted from their moments
 instead of pushed) continued by the model operator, optionally Anderson-accelerated (`solver.anderson`); C (kick,
 E×B; for FullDK half kick, E×B, half kick) with
 φ^m; X(dt/2); then φ^{n+1}
 from quasineutrality of the new state (`sol.phi`, `sol.E`). `sol.phi` must hold φ^n on entry
-([`es_quasineutral_phi!`](@ref) before the first step). With `solver.variable_coefficients`, the GMRES
+([`init_fields`](@ref) before the first step). With `solver.variable_coefficients`, the GMRES
 iteration counts of the stage solves and of the final solve are pushed to `iters` if given. Returns φ^m
 (on the backend of `sol.phi`).
 """
@@ -910,12 +936,12 @@ function step_es_charge_form!(
     sol::FieldSolution,
     grid::Grid,
     solver::ESChargeForm,
-    dt::Real;
-    phase::Real = 0,
+    simTime::SimulationTime;
     damping_rate::Real = 0,
     corrections::Int = 2,
     iters = nothing,
 )
+    dt, phase = simTime.dt, simTime.phase
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
     g = _es_geometry(grid, sol.phi.data)

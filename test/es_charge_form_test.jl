@@ -125,7 +125,13 @@ end
             )
             bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
             φ0 = bslLD._es_fft(sol.phi.data, g)[:, 2]
-            bslLD.step_es_charge_form!((el,), sol, grid, solver, dt)
+            bslLD.step_es_charge_form!(
+                (el,),
+                sol,
+                grid,
+                solver,
+                bslLD.SimulationTime(dt, dt),
+            )
             (φ0, bslLD._es_fft(sol.phi.data, g)[:, 2])
         end
         L0, L1 = reduce(hcat, first.(cols)), reduce(hcat, last.(cols))
@@ -134,25 +140,38 @@ end
         @test count(>(1e-3), abs.(ev)) == Nx - 1          # one zero: the projected x-Nyquist mode
     end
 
+    @testset "init_fields = quasineutral φ on zero fields, B = b0 b̂" begin
+        sp, grid, sol = es_setup()
+        solver = bslLD.ESChargeForm(; precondition_every = 1)
+        bslLD.es_quasineutral_phi!(sol, sp, grid, solver)
+        s = bslLD.init_fields(sp, grid, solver)
+        @test maximum(abs, s.phi.data) > 0
+        @test s.phi.data == sol.phi.data && all(s.E[d].data == sol.E[d].data for d = 1:3)
+        @test all(==(grid.b0), s.B[3].data) && all(iszero, s.B[1].data)
+        em = bslLD.init_fields(sp, grid, bslLD.EMSolverDKNoPol(1.0, 1 / 3670); E = sol.E)
+        @test em.E === sol.E && all(==(grid.b0), em.B[3].data)
+    end
+
     @testset "stable far above the fast-wave limit" begin
         let
             sp, grid, sol = es_setup()
-            solver = bslLD.ESChargeForm(; variable_coefficients = false, ion_response = :push)
+            solver =
+                bslLD.ESChargeForm(; variable_coefficients = false, ion_response = :push)
             bslLD.es_quasineutral_phi!(sol, sp, grid, solver)
             φ0 = maximum(abs, sol.phi.data)
-            phase = 0.0
-            for n = 1:10
+            simTime = bslLD.SimulationTime(0.05, 0.5)
+            while bslLD.continue_advection(simTime)
                 bslLD.step_es_charge_form!(
                     sp,
                     sol,
                     grid,
                     solver,
-                    0.05;
-                    phase,
+                    simTime;
                     damping_rate = 1.0,
                 )
-                phase += 0.05
+                bslLD.advance!(simTime, grid)
             end
+            @test simTime.step == 10 && simTime.phase ≈ 0.5
             @test maximum(abs, sol.phi.data) < φ0
         end
     end
@@ -174,17 +193,15 @@ end
         g = bslLD._es_geometry(grid)
         defect = map((true, false)) do vc
             el = bslLD.Species(
-                bslLD.FullDK(
-                    grid,
-                    ne;
-                    T_e = 1.0,
-                    Nv = 4,
-                    dealias = bslLD.Collocation(),
-                );
+                bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Collocation());
                 q = -1.0,
                 m = μ,
             )
-            solver = bslLD.ESChargeForm(; background = n0, variable_coefficients = vc, rtol = 1e-10)
+            solver = bslLD.ESChargeForm(;
+                background = n0,
+                variable_coefficients = vc,
+                rtol = 1e-10,
+            )
             z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
             sol = bslLD.FieldSolution(z3(), z3())
             bslLD.es_quasineutral_phi!(sol, (el,), grid, solver)
@@ -195,7 +212,7 @@ end
                 sol,
                 grid,
                 solver,
-                dt;
+                bslLD.SimulationTime(dt, dt);
                 damping_rate = κ,
                 corrections = 8,
             )
@@ -239,7 +256,7 @@ end
             sol,
             grid,
             solver,
-            dt;
+            bslLD.SimulationTime(dt, dt);
             damping_rate = κ,
             corrections = 4,
         )
@@ -271,11 +288,7 @@ end
             m = μ,
         )
         z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
-        reused = bslLD.ESChargeForm(;
-            background = n0,
-            rtol = 1e-10,
-            precondition_every = 3,
-        )
+        reused = bslLD.ESChargeForm(; background = n0, rtol = 1e-10, precondition_every = 3)
         fresh = bslLD.ESChargeForm(; background = n0, rtol = 1e-10, precondition_every = 1)
         s1, s2 = bslLD.FieldSolution(z3(), z3()), bslLD.FieldSolution(z3(), z3())
         bslLD.es_quasineutral_phi!(s1, (state(1e-4, 0.3),), grid, reused)     # builds the cache from this n̄
@@ -403,13 +416,7 @@ end
         E = bslLD.VectorField([bslLD.ScalarField(Ef[d].data) for d = 1:3])
         n0 = [exp(0.05L / 2π * sin(2π * x[i] / L)) for i = 1:8, j = 1:8, l = 1:4]
         fresh() = bslLD.Species(
-            bslLD.FullDK(
-                grid,
-                n0;
-                T_e = 1.0,
-                Nv = 16,
-                dealias = bslLD.Padded(),
-            );
+            bslLD.FullDK(grid, n0; T_e = 1.0, Nv = 16, dealias = bslLD.Padded());
             q = -1.0,
             m = μ,
         )
@@ -436,13 +443,7 @@ end
         x, y = collect(grid.xaxes[1]), collect(grid.xaxes[2])
         N, Ny = length(x), length(y)
         n = [1 + 0.1 * cos(π * x[i] / L) for i = 1:N, j = 1:Ny]
-        a = bslLD.FullDK(
-            grid,
-            n;
-            T_e = 1.0,
-            Nv = 32,
-            dealias = bslLD.Collocation(),
-        )
+        a = bslLD.FullDK(grid, n; T_e = 1.0, Nv = 32, dealias = bslLD.Collocation())
         b = bslLD.FullDK(
             grid,
             n;

@@ -169,19 +169,25 @@ Ex  = sol.E[1]   # ScalarField
 
 ### Electrostatic charge form (implicit E×B, periodic)
 
-`step_es_charge_form!(species, sol, grid, solver, dt; damping_rate, corrections)` advances kinetic species and one
+`step_es_charge_form!(species, sol, grid, solver, simTime; damping_rate, corrections)` advances kinetic species and one
 drift-kinetic species by an X–C–X step with quasineutrality, including the polarisation density of the drift species,
 imposed at t^{n+1}. The E×B response of the drift species is in the stage operator (implicit), which removes the
 fast-wave limit on Δt. Fields are periodic in x and y (and z); x1 may carry an arbitrary profile n₀(x1).
 
 ```julia
 el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, dealias = Padded()
-ions = bslLD.Species(1.0, 1.0, bslLD.Kinetic(f; method = bslLD.Fourier(; chunks = 8)))   # chunked sweeps: less memory
+ions = bslLD.Species(bslLD.Kinetic(grid; method = bslLD.Fourier(; chunks = 8)); q = 1.0, m = 1.0)   # f = 0; chunked sweeps: less memory
+ions.data .= bslLD.backend_array(f0)
 solver = bslLD.ESChargeForm(; anderson = 3)                       # defaults: production values (see below)
-sol = bslLD.FieldSolution(E, B)
-bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)          # φ^n
-bslLD.step_es_charge_form!((ions, el), sol, grid, solver, dt; damping_rate = 0.5)   # θ = 1/2 + κΔt
+sol = bslLD.init_fields((ions, el), grid, solver)                 # φ, E from quasineutrality; B = b0 b̂
+simTime = bslLD.SimulationTime(dt, T)
+while bslLD.continue_advection(simTime)
+    bslLD.step_es_charge_form!((ions, el), sol, grid, solver, simTime; damping_rate = 0.5)   # θ = 1/2 + κΔt
+    bslLD.advance!(simTime, grid)                                 # t and the reference gyro-phase
+end
 ```
+
+`init_fields(species, grid, solver; E, B)` also starts the electromagnetic solvers, from the given initial `E` and `B`.
 
 - `FullDK`: full-f drift-kinetic species on its own 1V grid (v∥ in units of 1/√m), x-dependent T_e, optional v∥ and k_y filters.
 - `ESChargeForm`, defaults = production values: `variable_coefficients = true` (nonlinear: the stage operator with n(x1, x2, x3),

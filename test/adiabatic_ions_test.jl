@@ -118,8 +118,7 @@ adi_sol(sz) = (
                     sol,
                     grid,
                     solver,
-                    dt;
-                    phase = (n - 1) * dt,
+                    bslLD.SimulationTime(dt, dt; phase = (n - 1) * dt);
                     damping_rate = κ,
                     corrections = 12,
                 )

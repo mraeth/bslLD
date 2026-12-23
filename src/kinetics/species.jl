@@ -48,17 +48,25 @@ Species
 
 # Full-orbit kinetic model (gyration in the rotating frame of the advectors).
 """
+    Kinetic(grid; method = Fourier())
     Kinetic(dist; method = Fourier())
 
 Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with the gyration in
 the rotating frame of the advectors. `method`: the advection method of the species pushes (`push_free!`,
-`push_field!`), e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`.
+`push_field!`), e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`. `Kinetic(grid)` allocates f = 0 on the
+active backend, to be filled through the species: `sp.data .= backend_array(f)`.
 """
 struct Kinetic{DG<:DistributionGrid,MT} <: DistributionModel
     dist::DG
     method::MT
 end
 Kinetic(dist::DistributionGrid; method = Fourier()) = Kinetic(dist, method)
+function Kinetic(grid::Grid; method = Fourier())
+    NX, NV = length(grid.xaxes), length(grid.vaxes)
+    sf = ScalarField(zeros(Tuple(length.((grid.xaxes..., grid.vaxes...)))))
+    ID = grid isa CartGrid ? Cart : Polar
+    return Kinetic(DistributionGridImpl{NX,NV,ID,typeof(sf)}(sf); method)
+end
 
 function Species(m::Real, q::Real, model::AbstractModel)
     T = promote_type(typeof(float(m)), typeof(float(q)))

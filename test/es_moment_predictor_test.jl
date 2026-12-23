@@ -33,7 +33,7 @@ end
 
 @testset "moment predictor (ion_response = :moments)" begin
     @testset "kick moments (1) = moments of the kicked f" begin
-        for (m, q) in ((1.0, 1.0), (4.0, 2.0))
+        for (m, q) in ((1.0, 1.0), (4.0, 2.0), (2.0, 1.0))
             grid, sp, φ = ep_ions(; m, q)
             g = bslLD._es_geometry(grid)
             dt, phase = 0.5, 0.3
@@ -83,6 +83,7 @@ end
         @test r5[1] < 3e-6 && r5[2] < 1e-6
         @test 5 < r3[1] / errs(; dt = 0.25, order = 3)[1] < 40     # ∝ (kτ)⁴: 16
         @test errs(; dt = 0.5, order = 5, m = 4.0, q = 2.0)[1] < 3e-6
+        @test errs(; dt = 0.5, order = 5, m = 2.0, q = 1.0)[1] < 3e-6     # q/m not an integer, |q| ≠ √m
     end
 
     @testset "one step: :moments = :push to the predictor accuracy" begin
@@ -99,13 +100,7 @@ end
                     i in eachindex(x), j in eachindex(y)
                 ]
             el = bslLD.Species(
-                bslLD.FullDK(
-                    grid,
-                    ne;
-                    T_e = 1.0,
-                    Nv = 4,
-                    dealias = bslLD.Padded(),
-                );
+                bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, dealias = bslLD.Padded());
                 q = -1.0,
                 m = μ,
             )
@@ -125,7 +120,7 @@ end
                 sol,
                 grid,
                 solver,
-                0.25;
+                bslLD.SimulationTime(0.25, 0.25);
                 damping_rate = 1.0,
                 corrections = 8,
             )

@@ -175,6 +175,20 @@ end
         end
     end
 
+    @testset "Kinetic(grid): f = 0, filled through the species" begin
+        ref = make()
+        sp =
+            bslLD.Species(bslLD.Kinetic(grid; method = bslLD.Lagrange(4)); q = 1.0, m = 1.0)
+        @test typeof(sp.dist) == typeof(ref.dist) && size(sp.data) == size(ref.data)
+        @test all(iszero, sp.data) && sp.method == bslLD.Lagrange(4)
+        sp.data .= ref.data
+        @test bslLD.compute_density(sp, grid).data == bslLD.compute_density(ref, grid).data
+        polar = bslLD.Kinetic(
+            bslLD.Grid([0.0, 0.0, 0.0], [L, 4.0, 2pi], [Nx, 4, 8], 1; type = bslLD.Polar),
+        )
+        @test polar.dist isa bslLD.DistributionGridImpl{1,2,bslLD.Polar}
+    end
+
     @testset "Kinetic(dist; method) reaches the pushes" begin
         # Chunked Fourier sweeps (the v sweep has a second v axis to chunk along) equal the unchunked ones to round-off;
         # a Lagrange stencil gives a different result, so the method is the one used.
@@ -207,13 +221,19 @@ end
             bslLD.ScalarField(zeros(Nx)),
         ])
         step(method) = begin
-            sp = bslLD.Species(4.0, -2.0, bslLD.Kinetic(bslLD.backend_copy(make()).dist; method))
+            sp = bslLD.Species(
+                4.0,
+                -2.0,
+                bslLD.Kinetic(bslLD.backend_copy(make()).dist; method),
+            )
             bslLD.push_free!(sp, grid, dt, bslLD.FirstHalf(); phase = 0.0)
             bslLD.push_field!(sp, E, grid, dt; phase = 0.0)
             bslLD.push_free!(sp, grid, dt, bslLD.SecondHalf(); phase = 0.0)
             sp
         end
-        ref, chunked, lag = step(bslLD.Fourier()), step(bslLD.Fourier(; chunks = 4)), step(bslLD.Lagrange(4))
+        ref, chunked, lag = step(bslLD.Fourier()),
+        step(bslLD.Fourier(; chunks = 4)),
+        step(bslLD.Lagrange(4))
         @test maximum(abs, chunked.dist.data .- ref.dist.data) < 1e-13
         @test maximum(abs, lag.dist.data .- ref.dist.data) > 1e-6
         @test bslLD.backend_copy(chunked).method == bslLD.Fourier(; chunks = 4)

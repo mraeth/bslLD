@@ -56,9 +56,8 @@ function _backend_es_steps()
         exp(0.2 * sin(2π * (x[i] + v[b]) / L)) * M[a] * M[b] * M[c] for
         i = 1:Nx, j = 1:Ny, a in eachindex(v), b in eachindex(v), c in eachindex(v)
     ]
-    sf = bslLD.ScalarField(f)
-    ions =
-        bslLD.Species(1.0, 1.0, bslLD.DistributionGridImpl{2,3,bslLD.Cart,typeof(sf)}(sf))
+    ions = bslLD.Species(bslLD.Kinetic(grid); q = 1.0, m = 1.0)
+    ions.data .= bslLD.backend_array(f)
     ni = bslLD.compute_density(ions.dist, grid).data
     ne =
         _host(ni) .*
@@ -68,8 +67,6 @@ function _backend_es_steps()
         q = -1.0,
         m = μ,
     )
-    z3() = bslLD.VectorField([bslLD.ScalarField(zeros(Nx, Ny)) for _ = 1:3])
-    sol = bslLD.FieldSolution(z3(), z3())
     solver = bslLD.ESChargeForm(;
         rtol = 1e-10,
         precondition_every = 2,
@@ -77,9 +74,18 @@ function _backend_es_steps()
         merge_free = true,
         moment_chunks = 3,
     )
-    bslLD.es_quasineutral_phi!(sol, (ions, el), grid, solver)
-    for _ = 1:2
-        bslLD.step_es_charge_form!((ions, el), sol, grid, solver, 0.25; damping_rate = 1.0)
+    sol = bslLD.init_fields((ions, el), grid, solver)
+    simTime = bslLD.SimulationTime(0.25, 0.5)
+    while bslLD.continue_advection(simTime)
+        bslLD.step_es_charge_form!(
+            (ions, el),
+            sol,
+            grid,
+            solver,
+            simTime;
+            damping_rate = 1.0,
+        )
+        bslLD.advance!(simTime, grid)
     end
     bslLD.es_sync_free!((ions, el), grid, solver)
     return Dict(

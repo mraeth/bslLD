@@ -1,7 +1,7 @@
 # Fused free streaming (advectorFused.jl) against the per-axis Fourier sweeps (advectX!), including the merged pair of
 # shifts and the density between them.
 # A 3x3v kinetic species with full-band f on a small grid (even and odd x lengths) and the rotating-frame phase of the case.
-function fused_setup(; seed = 1, nyquist = true)
+function fused_setup(; m = 1.0, q = 1.0, seed = 1, nyquist = true)
     grid = bslLD.Grid(
         [0.0, 0.0, 0.0, -4.0, -4.0, -4.0],
         [10.0, 7.0, 30.0, 4.0, 4.0, 4.0],
@@ -21,20 +21,22 @@ function fused_setup(; seed = 1, nyquist = true)
         end
     end
     sf = bslLD.ScalarField(f)
-    return bslLD.Species(
-        1.0,
-        1.0,
-        bslLD.DistributionGridImpl{3,3,bslLD.Cart,typeof(sf)}(sf),
-    ),
+    return bslLD.Species(m, q, bslLD.DistributionGridImpl{3,3,bslLD.Cart,typeof(sf)}(sf)),
     grid
 end
 relmax(a, b) = maximum(abs, a .- b) / maximum(abs, b)
 
 @testset "fused free streaming" begin
     dt, ph = 0.3, 0.7
-    @testset "one shift = the per-axis sweeps (Nyquist modes included)" begin
-        a, grid = fused_setup()
-        b, _ = fused_setup()
+    @testset "one shift = the per-axis sweeps (Nyquist modes included), m = $m, q = $q" for (
+        m,
+        q,
+    ) in (
+        (1.0, 1.0),
+        (2.0, 1.0),
+    )
+        a, grid = fused_setup(; m, q)
+        b, _ = fused_setup(; m, q)
         for at in (0.25, 0.75)
             t = bslLD._kinetic_time(a, grid, dt, ph, at, 0.5)
             bslLD.advectX!(a, grid, t)
