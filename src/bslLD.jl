@@ -45,7 +45,6 @@ using PlasmaCore:
     index_1d_to_nd,
     index_combined_to_1d,
     index_1d_to_combined,
-    spectral_multiply_kernel!,
     # Fields
     TensorField,
     ScalarField,

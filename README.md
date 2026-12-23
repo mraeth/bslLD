@@ -70,7 +70,9 @@ end
 
 `advectX!`/`advectV!` take a `method` keyword:
 
-- `Fourier()` (default): spectral shift, exact for periodic data.
+- `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
+  chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
+  `f` less at `n = 8`, somewhat slower on small arrays); the result is the same to round-off.
 - `Lagrange(W)`: centred Lagrange stencil of even width `W ≥ 2`; required for non-periodic boundaries.
 
 ```julia
@@ -80,6 +82,13 @@ bslLD.advectV!(f, grid, simTime, sol.E; method = bslLD.Lagrange(24))
 
 Wider stencils damp short wavelengths less: over 200 steps the amplitude retained at `kh = 0.5π` is
 0.03 for `W = 8`, 0.85 for `W = 16` and 0.99 for `W = 24`.
+
+### E×B push
+
+`exb_rk4!(f, phi, grid, dt; dealias = Padded())` advances ∂f/∂t = {f, φ/B₀} (φ frozen) by classical RK4.
+`Padded(; chunks = 8)` uses the 3/2-padded bracket, which has no aliasing and keeps all modes, in at most `chunks` chunks along
+the last velocity axis (the buffers of one chunk, about 6.5 copies of `f` at `chunks = 1`; same result to round-off).
+`Collocation()` forms the bracket on the grid, which aliases.
 
 The advection runs on the active backend (see [Backend Selection](#backend-selection)) and does not
 synchronise the device; synchronise before timing it. Buffers are cached per distribution;
@@ -181,7 +190,7 @@ sol.E .= sol.Enew   # commit the update
 The moments `J` and `Pi_diff` are computed from the kinetic distribution:
 
 ```julia
-rho    = bslLD.compute_density(f, grid)
+rho    = bslLD.compute_density(f, grid)           # the moments stay on the device of f
 J_perp = bslLD.compute_current(f, grid, phase)
 Pi     = bslLD.compute_momentum_tensor(f, grid, phase)
 ```

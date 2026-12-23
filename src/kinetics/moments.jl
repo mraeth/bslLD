@@ -9,83 +9,77 @@ function compute_density(
     )
 end
 
-@inline function _moment_setup(
-    f::DistributionGrid{DT,NX,NV,NXNV},
-    grid::CartGrid,
-) where {DT,NX,NV,NXNV}
-    vdims = ntuple(i -> NX + i, Val(NV))
-    dv = DT(prod(grid.delta[(NX+1):(NX+NV)]))
-    xsize = ntuple(i -> length(grid.xaxes[i]), Val(NX))
-    return vdims, dv, xsize
+_dv(f::DistributionGrid{DT,NX}, grid::CartGrid) where {DT,NX} =
+    DT(prod(grid.delta[(NX+1):end]))
+
+# Moments Σ_v f w(v) Δv for weight vectors w as one matrix product of f, viewed as (x points) × (v points), with the
+# weights (v points) × (moments): no temporary the size of f (`sum(f .* v; dims)` made one per moment). Equal to the
+# broadcast sums to round-off (summation order).
+_v_weight(v::AbstractVector, d, sv) =
+    vec(reshape(v, ntuple(k -> k == d ? length(v) : 1, length(sv))) .* ones(eltype(v), sv))
+
+function _v_moments(f::AbstractArray, NX, W::AbstractMatrix, dv)
+    xsize = size(f)[1:NX]
+    out = reshape(f, prod(xsize), :) * copyto!(similar(f, eltype(f), size(W)), W)
+    out .*= dv
+    return [reshape(out[:, j], xsize) for j in axes(W, 2)]
 end
 
 function _current_arrays(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    vdims, dv, xsize = _moment_setup(f, grid)
-    return ntuple(
-        a -> begin
-            v = backend_array(collect(grid.vaxes[a]))
-            vshape = ntuple(k -> k == NX + a ? length(v) : 1, Val(NXNV))
-            reshape(sum(f.data .* reshape(v, vshape), dims = vdims) * dv, xsize)
-        end,
-        Val(NV),
-    )
+    sv = size(f.data)[(NX+1):end]
+    W = reduce(hcat, [_v_weight(collect(DT, grid.vaxes[a]), a, sv) for a = 1:NV])
+    return Tuple(_v_moments(f.data, NX, W, _dv(f, grid)))
 end
 
 function compute_current(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    return VectorField([collect(J) for J in _current_arrays(f, grid)])
+    return VectorField(collect(_current_arrays(f, grid)))
 end
 
-function compute_current(sp::DistSpecies, grid::CartGrid, phase::Real)
-    f = sp.dist
-    J = compute_current(f, grid)
-    NV = length(J)
-    1 <= NV <= 3 || error("This function expects 1 <= NV <= 3.")
-    phi = -gyro_angle(sp, phase)
-    Rot = R(grid.Bdir, phi)
-    return Rot[1:NV, 1:NV] * J
-end
+# Gyro-phase rotation of the velocity moments of `sp`, and Rot · J component-wise on the arrays (a host matrix times a
+# VectorField indexes the device arrays by scalar).
+_moment_rotation(sp, grid, phase) = R(grid.Bdir, -gyro_angle(sp, phase))
 
-function _momentum_tensor_arrays(
-    f::DistributionGrid{DT,NX,NV,NXNV,Cart},
-    grid::CartGrid,
-) where {DT,NX,NV,NXNV}
-    vdims, dv, xsize = _moment_setup(f, grid)
+function _rotated_current_arrays(sp, grid::CartGrid, phase::Real)
+    J = _current_arrays(sp.dist, grid)
+    Rot = _moment_rotation(sp, grid, phase)
     return [
-        begin
-            va = backend_array(collect(grid.vaxes[a]))
-            vb = backend_array(collect(grid.vaxes[b]))
-            vashape = ntuple(k -> k == NX + a ? length(va) : 1, Val(NXNV))
-            vbshape = ntuple(k -> k == NX + b ? length(vb) : 1, Val(NXNV))
-            reshape(
-                sum(f.data .* reshape(va, vashape) .* reshape(vb, vbshape), dims = vdims) *
-                dv,
-                xsize,
-            )
-        end for a = 1:NV, b = 1:NV
+        sum(eltype(J[b])(Rot[a, b]) .* J[b] for b in eachindex(J)) for a in eachindex(J)
     ]
 end
+
+compute_current(sp::DistSpecies, grid::CartGrid, phase::Real) =
+    VectorField(_rotated_current_arrays(sp, grid, phase))
 
 function compute_momentum_tensor(
     f::DistributionGrid{DT,NX,NV,NXNV,Cart},
     grid::CartGrid,
 ) where {DT,NX,NV,NXNV}
-    return MatrixField(_momentum_tensor_arrays(f, grid))
+    sv = size(f.data)[(NX+1):end]
+    w = [_v_weight(collect(DT, grid.vaxes[a]), a, sv) for a = 1:NV]
+    pairs = [(a, b) for a = 1:NV for b = a:NV]                 # the tensor is symmetric
+    W = reduce(hcat, [w[a] .* w[b] for (a, b) in pairs])
+    m = Dict(pairs .=> _v_moments(f.data, NX, W, _dv(f, grid)))
+    return MatrixField([a <= b ? m[(a, b)] : copy(m[(b, a)]) for a = 1:NV, b = 1:NV])
 end
 
 function compute_momentum_tensor(sp::DistSpecies, grid::CartGrid, phase::Real)
     f = sp.dist
+    DT = eltype(f.data)
     Pi = compute_momentum_tensor(f, grid)
     NV = size(Pi, 1)
     1 <= NV <= 3 || error("This function expects 1 <= NV <= 3.")
-    phi = -gyro_angle(sp, phase)
-    Rot = R(grid.Bdir, phi)[1:NV, 1:NV]
-    return Rot * Pi * Rot'
+    Rot = _moment_rotation(sp, grid, phase)
+    # Rot Pi Rotᵀ component-wise on the arrays (host matrices times fields index device arrays by scalar).
+    return MatrixField([
+        sum(DT(Rot[a, c] * Rot[b, d]) .* Pi[c, d].data for c = 1:NV, d = 1:NV) for
+        a = 1:NV, b = 1:NV
+    ])
 end
 
 function compute_density(f::DistributionGrid, grid::PolarGrid)
@@ -109,14 +103,9 @@ compute_momentum_tensor(sp::DistSpecies, grid) = compute_momentum_tensor(sp.dist
 # in units of 1/√m), rotated by the phase. The arrays stay where the distribution is (device arrays on a GPU);
 # collect them for host use.
 function moments_at(sp::KineticSpecies, grid::CartGrid, phase::Real)
-    J = _current_arrays(sp.dist, grid)
-    NV = length(J)
-    NV <= 3 || error("This function expects 1 <= NV <= 3.")
-    Rot = R(grid.Bdir, -gyro_angle(sp, phase))
+    J = _rotated_current_arrays(sp, grid, phase)
     s = sp.q * thermal_velocity(sp)
     ρ = sp.q .* compute_density(sp.dist, grid).data
     z = zero(ρ)
-    T = eltype(ρ)
-    return ρ,
-    ntuple(d -> d <= NV ? s .* mapreduce(e -> T(Rot[d, e]) .* J[e], +, 1:NV) : z, 3)
+    return ρ, ntuple(d -> d <= length(J) ? s .* J[d] : z, 3)
 end
