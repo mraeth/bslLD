@@ -8,7 +8,8 @@
 # What a model provides for the explicit-species time steps, and where it is defined (kinetic model). Pushes and
 # moments dispatch on the species (they use its m, q); the model decides only through its type parameter:
 #   advectX!, advectV!          free streaming and field kick over a `substep`                     kinetics/advectorCart.jl
-#   advectExB!, apply_filters!  E×B push and filters of the drift species, nothing by default      maxwell/dk_full.jl
+#   apply_filters!              filters at the end of a step (default: none)                      maxwell/dk_full.jl
+#   advectExB!                  E×B push (drift species only)                                     maxwell/dk_full.jl
 #   moments_at                  charge density and current                                         kinetics/moments.jl
 #   response_class              coupling to a field solve (Magnetised, Drift)                      maxwell/species_coupling.jl
 #   save_state, restore_state!  trial-push protocol of the corrector steps                         time_stepping.jl

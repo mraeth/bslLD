@@ -17,7 +17,6 @@ function stepLie!(f, grid, simTime)
 end
 
 function stepStrang!(f, grid, simTime)
-
     # V half-step at phase(t)
     sol = bslLD.solve_fields(
         bslLD.Moments(bslLD.compute_density(f, grid)),

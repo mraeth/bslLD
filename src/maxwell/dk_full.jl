@@ -42,7 +42,7 @@ with φ frozen and the 3/2-padded bracket `dealias` ([`Padded`](@ref); `Padded(;
 `vfilter`: nothing, or `(α, p)` of the filamentation filter exp(−α (|k_v|/k_v,max)^p) on the v∥ spectrum once per step
 (e.g. `(36, 36)`), against the recurrence at 2π/(k∥Δv∥).
 `kyfilter`: nothing, or `(ν, k_c, n)` of the hyperviscous damping exp(−ν Δt (|k_y|/k_c)^(2n)) of F in k_y (x2, periodic) once per
-step (e.g. `(0.5, 20.0, 8)`).
+step (e.g. `(0.5, 20.0, 8)`). `advectX!` does not filter: a step calls [`apply_filters!`](@ref) after its last streaming.
 """
 function FullDK(
     field_grid::CartGrid,
@@ -112,8 +112,10 @@ const FullDKSpecies = Species{<:AbstractFloat,<:FullDK}
 # A model without a parallel axis has k∥ = 0: no streaming and no kick.
 _has_parallel(md::FullDK) = md.grid.Bdir <= length(md.grid.xaxes)
 
-# Parallel streaming and parallel kick. The gyro-phase of `simTime` has no effect along b̂.
-function advectX!(sp::FullDKSpecies, grid::CartGrid, simTime::SimulationTime)
+# Parallel streaming and parallel kick. The gyro-phase of `simTime` has no effect along b̂. Direction, method and boundary are
+# fixed by the model; without these methods such a call would reach the one of the kinetic species.
+function advectX!(sp::FullDKSpecies, grid::CartGrid, simTime::SimulationTime; kw...)
+    isempty(kw) || _fulldk_fixed()
     md, pz = getfield(sp, :model), grid.Bdir
     _has_parallel(md) &&
         _advect_x!(sp, md.grid, simTime, pz:pz, md.method, Periodic(), (pz,))
@@ -123,13 +125,24 @@ function advectV!(
     sp::FullDKSpecies,
     grid::CartGrid,
     simTime::SimulationTime,
-    E::VectorField,
+    E::VectorField;
+    kw...,
 )
+    isempty(kw) || _fulldk_fixed()
     md, pz = getfield(sp, :model), grid.Bdir
     _has_parallel(md) &&
         _advect_v!(sp, md.grid, simTime, E, 1:1, md.method, Periodic(), (pz,))
     return nothing
 end
+
+advectX!(::FullDKSpecies, ::CartGrid, ::SimulationTime, ::Int; kw...) = _fulldk_fixed()
+advectV!(::FullDKSpecies, ::CartGrid, ::SimulationTime, ::VectorField, ::Int; kw...) =
+    _fulldk_fixed()
+_fulldk_fixed() = throw(
+    ArgumentError(
+        "FullDK is advected along b̂ with its own method: no direction, no keywords",
+    ),
+)
 
 """
     apply_filters!(sp, dt)
@@ -155,10 +168,8 @@ end
 """
     advectExB!(sp, grid, simTime, φ::ScalarField)
 
-E×B advection of a drift species by the frozen potential `φ`, over `simTime.fraction_dt * simTime.dt` (nothing for other
-species).
+E×B advection of a drift species by the frozen potential `φ`, over `simTime.fraction_dt * simTime.dt`.
 """
-advectExB!(sp, grid::Grid, simTime::SimulationTime, φ::ScalarField) = nothing
 function advectExB!(sp::FullDKSpecies, grid::Grid, simTime::SimulationTime, φ::ScalarField)
     md = getfield(sp, :model)
     exb_rk4!(md.dist, φ, md.grid, _effective_dt(simTime); md.dealias)

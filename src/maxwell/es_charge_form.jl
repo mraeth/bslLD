@@ -476,7 +476,7 @@ init_fields(
 
 # --- Step ----------------------------------------------------------------------------------------------------------------
 
-# C of one species at the stage field: the kick, and the E×B push of a drift species. For FullDK the parallel kick is split in halves
+# C of one species at the stage field: the kick; for FullDK also the E×B push, with the parallel kick split in halves
 # around the E×B push: the two do not commute for k_z ≠ 0 at finite amplitude (their commutator is the E×B
 # advection of E∥), and kick-then-push is first order in it.
 function _push_stage!(sp, E, φ, grid, simTime)

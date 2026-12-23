@@ -60,11 +60,11 @@ function es_padded_product(D, n)
 end
 
 # Electrons alone (2D, k_z = 0) with the density n0(x) (1 + pert(x, y)) on the fixed background n0: (n0, electrons, grid).
-function es_electrons(pert; Nx = 16, Ny = 8, L = 100.0)
+function es_electrons(pert; Nx = 16, Ny = 8, L = 100.0, kw...)
     grid = bslLD.Grid([0.0, 0.0, -1.0], [L, L, 1.0], [Nx, Ny, 2], 2, 1.0, 3)
     x, y = collect.(grid.xaxes)
     n0 = [exp(0.05L / 2π * sin(2π * a / L)) for a in x, _ in y]
-    model = bslLD.FullDK(grid, n0 .* (1 .+ pert.(x, y')); T_e = 1.0, Nv = 4)
+    model = bslLD.FullDK(grid, n0 .* (1 .+ pert.(x, y')); T_e = 1.0, Nv = 4, kw...)
     return n0, bslLD.Species(model; q = -1.0, m = 1 / 3670), grid
 end
 
@@ -355,6 +355,42 @@ end
             T_e = 1.0,
             kyfilter = (1.0, 0.0, 2),
         )
+    end
+
+    @testset "the ES step filters, in the trial push and at its end" begin
+        n0, el, grid =
+            es_electrons((x, y) -> 1e-3 * cos(2π * y / 100); kyfilter = (1e3, 2π / 100, 1))
+        solver = bslLD.ESChargeForm(; background = n0)
+        sol, simTime =
+            bslLD.init_fields((el,), grid, solver), bslLD.SimulationTime(0.05, 0.05)
+        ky1(ρ) = maximum(
+            abs,
+            sum(ρ .* cis.(-2π .* grid.xaxes[2]' ./ 100); dims = 2) ./ size(ρ, 2),
+        )
+        @test ky1(bslLD.moments_at(el, grid, 0.0)[1]) > 1e-4
+        saved = (bslLD.save_state(el),)
+        ρ = bslLD._es_trial_rho(
+            (el,),
+            (nothing,),
+            saved,
+            sol.phi.data,
+            sol.E,
+            grid,
+            simTime,
+        )
+        @test ky1(ρ) < 1e-12
+        bslLD.step_es_charge_form!((el,), sol, grid, solver, simTime)
+        @test ky1(bslLD.moments_at(el, grid, 0.0)[1]) < 1e-12
+    end
+
+    @testset "FullDK rejects a direction and keywords" begin
+        _, el, grid = es_electrons((x, y) -> 0.0)
+        t = step_part(grid, 0.1, 0, 1)
+        E = bslLD.zero_vectorfield3(grid)
+        @test_throws ArgumentError bslLD.advectX!(el, grid, t; method = bslLD.Fourier())
+        @test_throws ArgumentError bslLD.advectX!(el, grid, t, 1)
+        @test_throws ArgumentError bslLD.advectV!(el, grid, t, E; vdirs = (3,))
+        @test_throws ArgumentError bslLD.advectV!(el, grid, t, E, 1)
     end
 
     @testset "C step at k_z ≠ 0: half kick, E×B, half kick is second order" begin

@@ -12,14 +12,14 @@ restore_state!(sp::DistSpecies, s) = (sp.dist.data .= s; sp)
     substep(simTime, grid, a, b; at = (a + b) / 2) -> SimulationTime
 
 The part from `a dt` to `b dt` of the step of `simTime`, for [`advectX!`](@ref) and [`advectV!`](@ref): its length is
-(b − a) dt, and the reference gyro-phase is the one at `at dt`, by default the middle. `simTime` itself is not changed (its
-phase is the one at the start of the step). An X–V–X Strang step:
+(b − a) dt, and the reference gyro-phase is the one at `at dt`, by default the middle. `simTime` is the
+whole step, with the phase at its start (not itself a `substep`), and is not changed. An X–V–X Strang step:
 
     advectX!(sp, grid, substep(simTime, grid, 0, 1/2))
     advectV!(sp, grid, substep(simTime, grid, 0, 1), E)
     advectX!(sp, grid, substep(simTime, grid, 1/2, 1))
 
-A V–X–V step kicks with the fields at its ends, so there with `at = 0` and `at = 1`. `b < a` undoes a sub-step.
+A V–X–V step that kicks with the fields at its ends takes `at = 0` and `at = 1` for the kicks. `b < a` undoes a sub-step.
 """
 function substep(
     simTime::SimulationTime,

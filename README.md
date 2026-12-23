@@ -68,15 +68,16 @@ end
 ```
 
 `substep(simTime, grid, a, b; at = (a + b) / 2)` is the part from a·dt to b·dt of the step, with the reference gyro-phase at
-`at`·dt (default: the middle). Any splitting is written with it, for every species: the X–V–X step above uses the
-defaults; a V–X–V step kicks with the fields at its ends, so with `at = 0` and `at = 1`. `simTime` itself is not changed until
+`at`·dt (default: the middle). Any splitting is written with it, for every species on a Cartesian grid: the X–V–X step above
+uses the defaults; a V–X–V step that kicks with the fields at its ends takes `at = 0` and `at = 1` for the kicks. A `FullDK`
+species also needs `advectExB!` for its E×B push and `apply_filters!(sp, dt)` after the last streaming. `simTime` itself is not changed until
 `advance!`; passed directly to an advector it is the whole step at the phase of its start (first order with gyration).
 
 ### Interpolation method
 
 `advectX!`/`advectV!` take a `method` keyword, by default the `method` of the species (`Kinetic(grid; method)`). `advectX!`
-without a direction advects all x axes; with `Fourier` and periodic x that is one FFT over all of them, equal to the sweeps
-along each axis to round-off, faster, and with a buffer of one slice of `f`.
+without a direction advects all x axes; with `Fourier` and two or more periodic x axes that is one FFT over all of them, equal
+to the sweeps along each axis to round-off, faster, and with a buffer of one slice of `f` (`chunks` has no effect there).
 
 - `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
   chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of

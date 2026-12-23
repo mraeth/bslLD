@@ -5,7 +5,6 @@ include("../scripts/select_backend.jl")
 using HDF5
 
 function stepStrang!(f, grid, simTime)
-
     # K–V half-step at phase(t)
     rho = bslLD.compute_density(f, grid)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.AdiabaticSolver())
@@ -20,7 +19,6 @@ function stepStrang!(f, grid, simTime)
     sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.AdiabaticSolver())
     bslLD.advectV!(f, grid, bslLD.substep(simTime, grid, 1 / 2, 1; at = 1), sol.E)
     bslLD.add_kappaT!(f, grid, simTime.dt * 0.5, 0.1, sol.E)
-
 
     diags!(bslLD.compute_density(f, grid), simTime)
 end
