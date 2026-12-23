@@ -18,11 +18,16 @@ _dv(f::DistributionGrid{DT,NX}, grid::CartGrid) where {DT,NX} =
 _v_weight(v::AbstractVector, d, sv) =
     vec(reshape(v, ntuple(k -> k == d ? length(v) : 1, length(sv))) .* ones(eltype(v), sv))
 
-function _v_moments(f::AbstractArray, NX, W::AbstractMatrix, dv)
-    xsize = size(f)[1:NX]
-    out = reshape(f, prod(xsize), :) * copyto!(similar(f, eltype(f), size(W)), W)
+function _v_products(f::AbstractArray, NX, W::AbstractMatrix, dv)
+    out = reshape(f, prod(size(f)[1:NX]), :) * copyto!(similar(f, eltype(f), size(W)), W)
     out .*= dv
-    return [reshape(out[:, j], xsize) for j in axes(W, 2)]
+    return out
+end
+
+# The same as one x array per moment.
+function _v_moments(f::AbstractArray, NX, W::AbstractMatrix, dv)
+    out = _v_products(f, NX, W, dv)
+    return [reshape(out[:, j], size(f)[1:NX]) for j in axes(W, 2)]
 end
 
 function _current_arrays(

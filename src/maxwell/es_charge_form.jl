@@ -292,75 +292,21 @@ function _es_galerkin(M, k2, g::_ESGeometry)
     return MΠ⊥ .- Z * (Z' * MΠ⊥) .+ maximum(abs, M) .* (Z * Z'), I - Z * Z'
 end
 
-# The solution operators W = (Π⊥ M Π⊥ + cΠ)⁻¹ Π⊥ of the host operators M at g.reps, on the backend of the geometry: LAPACK
-# per index on the host, a batched Gauss–Jordan kernel on a device.
+# The solution operators W = (Π⊥ M Π⊥ + cΠ)⁻¹ Π⊥ of the host operators M at g.reps, by LAPACK on the host (one BLAS thread per
+# index; on 8 cores faster than a batched Gauss–Jordan kernel on an H100), on the backend of the geometry.
 function _es_inverses(M::Array{<:Complex,3}, g::_ESGeometry)
-    G, W = similar(M), similar(M)
-    Threads.@threads for m in axes(M, 3)
-        G[:, :, m], W[:, :, m] = _es_galerkin(M[:, :, m], g.k[g.reps[m]][1], g)
-        g.mask isa Array && (W[:, :, m] .= G[:, :, m] \ W[:, :, m])
+    W = similar(M)
+    nb = BLAS.get_num_threads()
+    BLAS.set_num_threads(1)
+    try
+        Threads.@threads for m in axes(M, 3)
+            G, Q = _es_galerkin(M[:, :, m], g.k[g.reps[m]][1], g)
+            W[:, :, m] .= G \ Q
+        end
+    finally
+        BLAS.set_num_threads(nb)
     end
-    g.mask isa Array && return W
-    return _es_gauss_jordan!(_on(g.mask, G), _on(g.mask, W))
-end
-
-# Solves A[:, :, m] X = B[:, :, m] for every m in place (B ← X, A destroyed): Gauss–Jordan with partial pivoting,
-# one workgroup per m. The first thread of the group finds the pivot and swaps the rows; rows are then eliminated
-# in parallel.
-@kernel function _es_gauss_jordan_kernel!(A, B, pv)
-    m = @index(Group, Linear)
-    t = @index(Local, Linear)
-    T = @groupsize()[1]
-    N = size(A, 1)
-    R = size(B, 2)
-    for k = 1:N
-        if t == 1
-            p = k
-            amax = abs(A[k, k, m])
-            for i = (k+1):N
-                a = abs(A[i, k, m])
-                a > amax && (amax = a; p = i)
-            end
-            if p != k
-                for j = 1:N
-                    A[k, j, m], A[p, j, m] = A[p, j, m], A[k, j, m]
-                end
-                for j = 1:R
-                    B[k, j, m], B[p, j, m] = B[p, j, m], B[k, j, m]
-                end
-            end
-            pv[m] = A[k, k, m]
-        end
-        @synchronize
-        for j = (k+t-1):T:N
-            A[k, j, m] /= pv[m]
-        end
-        for j = t:T:R
-            B[k, j, m] /= pv[m]
-        end
-        @synchronize
-        for i = t:T:N
-            if i != k
-                f = A[i, k, m]
-                for j = k:N
-                    A[i, j, m] -= f * A[k, j, m]
-                end
-                for j = 1:R
-                    B[i, j, m] -= f * B[k, j, m]
-                end
-            end
-        end
-        @synchronize
-    end
-end
-
-function _es_gauss_jordan!(A, B)
-    be = get_backend(A)
-    T = min(size(A, 1), 256)
-    pv = similar(A, size(A, 3))
-    _es_gauss_jordan_kernel!(be, T)(A, B, pv; ndrange = T * size(A, 3))
-    KernelAbstractions.synchronize(be)
-    return B
+    return _on(g.mask, W)
 end
 
 @kernel function _es_matvec_kernel!(y, @Const(W), @Const(x), @Const(rep))
