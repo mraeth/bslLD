@@ -18,7 +18,7 @@ end
 
 function stepStrang!(f, grid, simTime)
     phase_start = simTime.phase
-    Ω = bslLD.gyro_frequency(f, grid)
+    Ω = grid.b0
 
     # V half-step at phase(t)
     sol = bslLD.solve_fields(
@@ -57,7 +57,7 @@ function run_test(dt, grid, stepFunc)
 
     while bslLD.continue_advection(simTime)
         stepFunc(f, grid, simTime)
-        bslLD.advance!(simTime, bslLD.gyro_frequency(f, grid))
+        bslLD.advance!(simTime, grid)
     end
 
     return bslLD.compute_density(f, grid).data

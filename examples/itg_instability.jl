@@ -6,7 +6,7 @@ using HDF5
 
 function stepStrang!(f, grid, simTime)
     phase_start = simTime.phase
-    Ω = bslLD.gyro_frequency(f, grid)
+    Ω = grid.b0
 
     # K–V half-step at phase(t)
     rho = bslLD.compute_density(f, grid)
@@ -91,7 +91,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
 
     while bslLD.continue_advection(simTime, true)
         stepStrang!(f, grid, simTime)
-        bslLD.advance!(simTime, bslLD.gyro_frequency(f, grid))
+        bslLD.advance!(simTime, grid)
     end
 
 end

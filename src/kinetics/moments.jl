@@ -46,7 +46,7 @@ function compute_current(sp::DistSpecies, grid::CartGrid, phase::Real)
     J = compute_current(f, grid)
     NV = length(J)
     1 <= NV <= 3 || error("This function expects 1 <= NV <= 3.")
-    phi = -electric_acceleration_scale(sp) * phase
+    phi = -gyro_angle(sp, phase)
     Rot = R(grid.Bdir, phi)
     return Rot[1:NV, 1:NV] * J
 end
@@ -83,7 +83,7 @@ function compute_momentum_tensor(sp::DistSpecies, grid::CartGrid, phase::Real)
     Pi = compute_momentum_tensor(f, grid)
     NV = size(Pi, 1)
     1 <= NV <= 3 || error("This function expects 1 <= NV <= 3.")
-    phi = -electric_acceleration_scale(sp) * phase
+    phi = -gyro_angle(sp, phase)
     Rot = R(grid.Bdir, phi)[1:NV, 1:NV]
     return Rot * Pi * Rot'
 end
@@ -105,14 +105,14 @@ compute_current(sp::DistSpecies, grid) = compute_current(sp.dist, grid)
 compute_momentum_tensor(sp::DistSpecies, grid) = compute_momentum_tensor(sp.dist, grid)
 
 # Charge density q n and field-indexed current J (3 components, zero where there is no velocity axis) of a
-# kinetic species at gyro-phase `phase`: the physical current is q/√m times the velocity moment of f (velocities
+# kinetic species at the reference gyro-phase `phase`: the physical current is q/√m times the velocity moment of f (velocities
 # in units of 1/√m), rotated by the phase. The arrays stay where the distribution is (device arrays on a GPU);
 # collect them for host use.
 function moments_at(sp::KineticSpecies, grid::CartGrid, phase::Real)
     J = _current_arrays(sp.dist, grid)
     NV = length(J)
     NV <= 3 || error("This function expects 1 <= NV <= 3.")
-    Rot = R(grid.Bdir, -electric_acceleration_scale(sp) * phase)
+    Rot = R(grid.Bdir, -gyro_angle(sp, phase))
     s = sp.q * thermal_velocity(sp)
     ρ = sp.q .* compute_density(sp.dist, grid).data
     z = zero(ρ)

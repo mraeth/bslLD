@@ -864,7 +864,7 @@ function _x_context(
         DT(electric_acceleration_scale(sp)),
         _mirror_flip(grid.Bdir, dir, Val(NV), vdirs),
         vdirs,
-        _x_rotation(grid, dir, vdirs, electric_acceleration_scale(sp) * simTime.phase, DT),
+        _x_rotation(grid, dir, vdirs, gyro_angle(sp, simTime.phase), DT),
     )
 end
 
@@ -891,7 +891,7 @@ function _v_context(
         DT(grid.delta[NX+dir]),
         DT(electric_acceleration_scale(sp)),
         vdirs,
-        _v_rotation(grid, dir, vdirs, electric_acceleration_scale(sp) * simTime.phase, DT),
+        _v_rotation(grid, dir, vdirs, gyro_angle(sp, simTime.phase), DT),
     )
 end
 

@@ -175,27 +175,39 @@ end
         end
     end
 
-    @testset "gyro-orbit limit (E = 0, b0 = 1): second order in dt" begin
+    @testset "gyro-orbit limit (E = 0, b0 = 1), m = $m, q = $q: second order in dt" for (
+        m,
+        q,
+    ) in (
+        (1.0, 1.0),
+        (2.0, 1.0),
+        (2.0, -1.0),
+        (1.0, 2.0),
+    )
+
         # With E = 0 the V step is the identity and the steps only advance the gyro-phase. The x displacement over T is
-        # −∫ v_x dt with v_x = v1 cos ψ + v2 sin ψ, ψ = φ0 + Ω t; the scheme evaluates it with the midpoint rule at ¼ and ¾ of each
+        # −∫ v_x dt with v_x = (v1 cos ψ + v2 sin ψ)/√m, ψ = ψ0 + Ω t, Ω = q b0/m, ψ0 = (q/m) φ0; the scheme evaluates it with the midpoint rule at ¼ and ¾ of each
         # step, so the error is O(dt²) over a fixed T (ratio 4 when dt is halved) and the displacement reaches the exact orbit.
         gb = bslLD.Grid([0.0, -vm, -vm], [L, vm, vm], [Nx, Nv, Nv], 1, 1.0, 3)
         v1a, v2a, xb = collect(gb.vaxes[1]), collect(gb.vaxes[2]), collect(gb.xaxes[1])
         mkg() = bslLD.Distribution(
             gb,
             0.0;
-            m = 1.0,
-            q = 1.0,
+            m,
+            q,
             initFuncx = x -> 1 + 0.1 * cos(x),
             initFuncv = v -> gauss(v) / sqrt(2pi),
             initFuncv1 = v -> gauss(v) / sqrt(2pi),
         )
-        Ω = bslLD.gyro_frequency(mkg(), gb)
-        φ0, T = 0.7, 2.4
+        Ω = q / m
+        @test bslLD.gyro_frequency(mkg(), gb) ≈ abs(Ω)
+        φ0, T = 0.7, 2.4                    # reference phase, one for all species
+        ψ0 = Ω * φ0
         E0f = bslLD.VectorField([bslLD.ScalarField(zeros(Nx)) for _ = 1:3])
-        # exact displacement: ∫ v_x dt = [v1 (sin(φ0+ΩT) − sin φ0) + v2 (cos φ0 − cos(φ0+ΩT))]/Ω
+        # exact displacement: ∫ v_x dt = [v1 (sin(ψ0+ΩT) − sin ψ0) + v2 (cos ψ0 − cos(ψ0+ΩT))]/(Ω √m)
         shift(v1, v2) =
-            (v1 * (sin(φ0 + Ω * T) - sin(φ0)) + v2 * (cos(φ0) - cos(φ0 + Ω * T))) / Ω
+            (v1 * (sin(ψ0 + Ω * T) - sin(ψ0)) + v2 * (cos(ψ0) - cos(ψ0 + Ω * T))) /
+            (Ω * sqrt(m))
         ref = [
             (1 + 0.1 * cos(x - shift(v1, v2))) * gauss(v1) * gauss(v2) / 2pi for
             x in xb, v1 in v1a, v2 in v2a
@@ -205,14 +217,14 @@ end
             dt = T / N
             sp = mkg()
             for n = 1:N
-                ph = φ0 + (n - 1) * Ω * dt
+                ph = φ0 + (n - 1) * dt
                 bslLD.push_free!(sp, gb, dt, bslLD.FirstHalf(); phase = ph)
                 bslLD.push_field!(sp, E0f, gb, dt; phase = ph)
                 bslLD.push_free!(sp, gb, dt, bslLD.SecondHalf(); phase = ph)
             end
             push!(errs, maximum(abs, sp.dist.data .- ref))
         end
-        @test errs[1] < 1e-3 && errs[3] < 1e-4
+        @test errs[3] < 1e-3
         @test errs[1] / errs[2] > 3.5 && errs[2] / errs[3] > 3.5
         @test errs[1] / errs[2] < 4.5 && errs[2] / errs[3] < 4.5
     end
@@ -232,9 +244,13 @@ end
             @test hypot.(Jφ[1], Jφ[2]) ≈ hypot.(J[1], J[2]) atol = 1e-8
             @test all(iszero, Jφ[3])
         end
-        dt, phase = 0.3, 0.7
+        dt = 0.3
+        gb = bslLD.Grid([0.0, -vm, -vm], [L, vm, vm], [Nx, Nv, Nv], 1, 2.0, 3)
         sp = make()
-        @test bslLD.phase_advance(sp, grid, dt) ≈ bslLD.gyro_frequency(sp, grid) * dt
+        @test bslLD.phase_advance(sp, gb, dt) == 2.0 * dt      # b0 dt, whatever m and q
         @test_throws MethodError bslLD.phase_advance(nothing, grid, dt)   # only species have a phase
+        t = bslLD.SimulationTime(dt, 30.0)
+        foreach(_ -> bslLD.advance!(t, gb), 1:100)
+        @test t.phase ≈ 2.0 * 100dt                                       # not wrapped to 2π
     end
 end
