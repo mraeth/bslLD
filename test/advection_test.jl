@@ -268,10 +268,10 @@ end
     grid = bslLD.Grid([0.0, -1.5, -1.5], [2pi, 1.5, 1.5], [nx, nvx, nvx], 1)
     simTime = bslLD.SimulationTime(0.3, 0.3)
     nv1, nv2 = length.(grid.vaxes)          # v axes include both endpoints
-    lag, mirror = bslLD.Lagrange(8), bslLD.Mirror()
+    walls = (; boundary = bslLD.Mirror(), method = bslLD.Lagrange(8))
 
     function seed(fun)
-        f = bslLD.Distribution(grid, 0.01)
+        f = bslLD.Distribution(grid, 0.01; walls...)
         for ix = 1:nx, j1 = 1:nv1, j2 = 1:nv2
             f.data[ix, j1, j2] =
                 fun(grid.xaxes[1][ix], grid.vaxes[1][j1], grid.vaxes[2][j2])
@@ -286,7 +286,7 @@ end
         # included, sees the same value, so the mirror must be a no-op
         f = seed((x, v1, v2) -> exp(-(v1^2 + v2^2) / 2))
         before = copy(f.data)
-        bslLD.advectX!(f, grid, simTime; method = lag, boundary = mirror)
+        bslLD.advectX!(f, grid, simTime)
         @test maximum(abs, f.data .- before) < 1e-15
     end
 
@@ -295,7 +295,7 @@ end
         # region changes while the interior stays a plain periodic-free shift
         f = seed((x, v1, v2) -> v2 * exp(-(v1^2 + v2^2) / 2))
         before = copy(f.data)
-        bslLD.advectX!(f, grid, simTime; method = lag, boundary = mirror)
+        bslLD.advectX!(f, grid, simTime)
         delta = abs.(f.data .- before)
         @test maximum(delta) > 0.1                      # the wall reacts
         @test maximum(delta[7:10, :, :]) < 1e-15        # the interior does not
@@ -305,7 +305,7 @@ end
         f = seed((x, v1, v2) -> (1 + 0.3sin(x)) * exp(-(v1^2 + v2^2) / 2) * (1 + 0.2v1))
         m_plain, m_trapz = sum(f.data), trapz(f.data)
         for _ = 1:20
-            bslLD.advectX!(f, grid, simTime; method = lag, boundary = mirror)
+            bslLD.advectX!(f, grid, simTime)
         end
         @test abs(trapz(f.data) - m_trapz) < 1e-13 * abs(m_trapz)
         # the plain sum over-weights the two mirror nodes and drifts at O(h^2)
@@ -317,7 +317,7 @@ end
         before = copy(f.data)
         still = bslLD.SimulationTime(1.0, 1.0)          # no shift: symmetrise only
         still.dt = 0.0                                  # (dt = 0 up front divides by zero)
-        bslLD.advectX!(f, grid, still; method = lag, boundary = mirror)
+        bslLD.advectX!(f, grid, still)
         for i in (1, nx), j1 = 1:nv1, j2 = 1:nv2
             @test f.data[i, j1, j2] ≈
                   (before[i, j1, j2] + before[i, nv1+1-j1, nv2+1-j2]) / 2
@@ -333,7 +333,7 @@ end
         val(x, v1, v2) =
             (1 + 0.3sin(x)) * exp(-(v1^2 + v2^2) / 2) * (1 + 0.2v1 + 0.4v2 + 0.1v1 * v2^2)
         function mk(swap)
-            f = bslLD.Distribution(gB, 0.01)
+            f = bslLD.Distribution(gB, 0.01; walls...)
             for ix = 1:nx, j1 = 1:nv1, j2 = 1:nv2
                 w1, w2 = gB.vaxes[1][j1], gB.vaxes[2][j2]
                 f.data[ix, j1, j2] =
@@ -342,13 +342,13 @@ end
             return f
         end
         a, b = mk(true), mk(false)
-        bslLD.advectX!(a, gB, simTime; method = lag, boundary = mirror, vdirs = (2, 1))
-        bslLD.advectX!(b, gB, simTime; method = lag, boundary = mirror)
+        bslLD.advectX!(a, gB, simTime; vdirs = (2, 1))
+        bslLD.advectX!(b, gB, simTime)
         @test maximum(abs, a.data .- permutedims(b.data, (1, 3, 2))) < 1e-12
         # the test is not vacuous: the wall acts, and the flip of one component differs from the flip of both
         # (the default map on the same data without the swap gives another result)
         c = mk(true)
-        bslLD.advectX!(c, gB, simTime; method = lag, boundary = mirror)
+        bslLD.advectX!(c, gB, simTime)
         @test maximum(abs, c.data .- a.data) > 1e-3
         @test maximum(abs, b.data .- mk(false).data) > 1e-3
     end
@@ -361,26 +361,42 @@ end
             grid,
             simTime;
             method = bslLD.Fourier(),
-            boundary = mirror,
         )
-        @test_throws ArgumentError bslLD.advectV!(
+        @test_throws ArgumentError bslLD.Kinetic(f.dist; boundary = bslLD.Mirror())
+        # the boundary belongs to the model: the advectors take none
+        @test_throws MethodError bslLD.advectX!(f, grid, simTime; boundary = bslLD.Mirror())
+        @test_throws MethodError bslLD.advectV!(
             f,
             grid,
             simTime,
             e_field;
-            method = lag,
-            boundary = mirror,
+            boundary = bslLD.Mirror(),
         )
 
         # a velocity axis that is not symmetric about zero cannot pair v with -v
         skew = bslLD.Grid([0.0, -1.0, -1.5], [2pi, 2.0, 1.5], [nx, nvx, nvx], 1)
-        g = bslLD.Distribution(skew, 0.01)
-        @test_throws ArgumentError bslLD.advectX!(
-            g,
-            skew,
-            simTime;
-            method = lag,
-            boundary = mirror,
+        g = bslLD.Distribution(skew, 0.01; walls...)
+        @test_throws ArgumentError bslLD.advectX!(g, skew, simTime)
+    end
+
+    @testset "one boundary per direction: Mirror() in x1, periodic x2" begin
+        g2 = bslLD.Grid([0.0, 0.0, -1.5, -1.5], [2pi, 2pi, 1.5, 1.5], [12, 10, 6, 6], 2)
+        make(b) = (
+            f = bslLD.Distribution(g2, 0.0; boundary = b, method = bslLD.Lagrange(4));
+            f.data .= bslLD.backend_array([
+                1 + 0.5sin(1.7k) + 0.25cos(0.37k) for k in LinearIndices(f.data)
+            ]);
+            f
         )
+        M, P = bslLD.Mirror(), bslLD.Periodic()
+        a, b, c = make((M, P)), make((M, M)), make((P, P))
+        bslLD.advectX!(a, g2, simTime)
+        bslLD.advectX!(b, g2, simTime, 1)               # x1 with Mirror(), then x2 periodic
+        x1 = copy(b.data)
+        c.data .= x1
+        bslLD.advectX!(c, g2, simTime, 2)
+        @test a.data == c.data
+        bslLD.advectX!(b, g2, simTime, 2)
+        @test maximum(abs, a.data .- b.data) > 1e-3
     end
 end

@@ -73,6 +73,7 @@ using PlasmaCore:
     # Derivative operators and boundary conditions
     FD,
     Spectral,
+    AbstractBoundary,
     Periodic,
     Mirror,
     div,
@@ -111,6 +112,7 @@ using PlasmaCore:
     backend_synchronize!
 
 include("kinetics/interpolation.jl")
+include("kinetics/boundaries.jl")
 include("kinetics/species.jl")
 include("kinetics/advectorCart.jl")
 include("kinetics/advectorFused.jl")

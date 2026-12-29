@@ -20,9 +20,10 @@
 # a damping rate ν (|k_y|/k_c)^(2n) on every k_y ≠ 0 component (k_y = 0, the y average, exactly kept): it cuts the fast ETG-like
 # modes above k_c while leaving k_y ≪ k_c alone. The trial pushes of the stage solve apply it too, so the solve stays consistent.
 
-struct FullDK{DG<:DistributionGrid,G<:Grid,MT,VM,KF} <: DistributionModel
+struct FullDK{DG<:DistributionGrid,G<:Grid,B<:Tuple,MT,VM,KF} <: DistributionModel
     dist::DG      # F on `grid`
     grid::G       # x axes of the field grid, one v∥ axis
+    boundary::B   # of each x direction: all periodic, or point-mirror walls along x1
     T_e::Vector{Float64}  # electron temperature along x1 (the Maxwellian of the initial state and of G(k∥))
     method::MT    # Fourier() or Lagrange(order) for the parallel streaming
     dealias::Padded  # the 3/2-padded bracket of the RK4 E×B push, with its number of chunks
@@ -31,12 +32,14 @@ struct FullDK{DG<:DistributionGrid,G<:Grid,MT,VM,KF} <: DistributionModel
 end
 
 """
-    FullDK(field_grid, n; T_e, Nv = 64, vmax = 6, method = Fourier(), dealias = Padded(),
+    FullDK(field_grid, n; T_e, boundary = Periodic(), Nv = 64, vmax = 6, method = Fourier(), dealias = Padded(),
            vfilter = nothing, kyfilter = nothing)
 
 Full-f drift-kinetic model on the x axes of `field_grid` with a v∥ axis of `Nv` intervals (`Nv + 1`
 nodes) on ±`vmax` √max T_e, initialised as n(x) F_M(v∥; T_e(x1)) with the density `n` (a host or device array of the spatial
 shape) and a Maxwellian normalised on the grid at every x1. `T_e`: a number, a vector along x1, or a function of x1. Species: `Species(FullDK(grid, n; T_e); q = -1, m = μ)`.
+`boundary`: `Periodic()`, or point-mirror walls along x1, `(PointMirror(), Periodic(), Periodic())` ([`PointMirror`](@ref)); `n`,
+F and `T_e` are then on the half box. Only the E×B advection couples x1 nodes; it works on the doubled box internally.
 The E×B advection needs b̂ = x̂3 (`field_grid.Bdir == 3`); it is integrated over the step by RK4
 with φ frozen and the 3/2-padded bracket `dealias` ([`Padded`](@ref); `Padded(; chunks)` trades memory for time).
 `vfilter`: nothing, or `(α, p)` of the filamentation filter exp(−α (|k_v|/k_v,max)^p) on the v∥ spectrum once per step
@@ -48,6 +51,7 @@ function FullDK(
     field_grid::CartGrid,
     n::AbstractArray;
     T_e,
+    boundary = Periodic(),
     Nv::Int = 64,
     vmax::Real = 6,
     method = Fourier(),
@@ -65,6 +69,10 @@ function FullDK(
     field_grid.Bdir == 3 ||
         throw(ArgumentError("FullDK needs b̂ = x̂3 (Bdir = 3) for the E×B bracket"))
     nx = length(field_grid.xaxes)
+    boundary = _x_boundaries(boundary, nx)
+    any(b -> b isa Mirror, boundary) &&
+        throw(ArgumentError("FullDK supports Periodic() and PointMirror(), not Mirror()"))
+    _check_x1_grid(field_grid, boundary[1])
     size(n) == Tuple(length.(field_grid.xaxes)) || throw(
         ArgumentError(
             "density of size $(size(n)), grid $(Tuple(length.(field_grid.xaxes)))",
@@ -104,7 +112,7 @@ function FullDK(
         ky = 2π / (Ny * grid.delta[2]) .* abs.(fftfreq(Ny, Ny))          # periodic x2: L_y = N_y Δy
         kyrate = along(ν .* (ky ./ kc) .^ (2nn), 2)
     end
-    return FullDK(dist, grid, Te, method, dealias, vmask, kyrate)
+    return FullDK(dist, grid, boundary, Te, method, dealias, vmask, kyrate)
 end
 
 const FullDKSpecies = Species{<:AbstractFloat,<:FullDK}
@@ -117,8 +125,7 @@ _has_parallel(md::FullDK) = md.grid.Bdir <= length(md.grid.xaxes)
 function advectX!(sp::FullDKSpecies, grid::CartGrid, simTime::SimulationTime; kw...)
     isempty(kw) || _fulldk_fixed()
     md, pz = getfield(sp, :model), grid.Bdir
-    _has_parallel(md) &&
-        _advect_x!(sp, md.grid, simTime, pz:pz, md.method, Periodic(), (pz,))
+    _has_parallel(md) && _advect_x!(sp, md.grid, simTime, pz:pz, md.method, (pz,))
     return nothing
 end
 function advectV!(
@@ -130,8 +137,7 @@ function advectV!(
 )
     isempty(kw) || _fulldk_fixed()
     md, pz = getfield(sp, :model), grid.Bdir
-    _has_parallel(md) &&
-        _advect_v!(sp, md.grid, simTime, E, 1:1, md.method, Periodic(), (pz,))
+    _has_parallel(md) && _advect_v!(sp, md.grid, simTime, E, 1:1, md.method, (pz,))
     return nothing
 end
 
@@ -172,9 +178,11 @@ E×B advection of a drift species by the frozen potential `φ`, over `simTime.fr
 """
 function advectExB!(sp::FullDKSpecies, grid::Grid, simTime::SimulationTime, φ::ScalarField)
     md = getfield(sp, :model)
-    exb_rk4!(md.dist, φ, md.grid, _effective_dt(simTime); md.dealias)
+    dt = _effective_dt(simTime)
+    exb_rk4!(md.dist, φ, md.grid, dt; md.dealias, boundary = md.boundary[1])
     return nothing
 end
+_exb_boundary(sp::FullDKSpecies) = sp.boundary[1]
 
 # Charge density q ∫F and the parallel current q (1/√m) ∫v F at index Bdir.
 function moments_at(sp::FullDKSpecies, grid::Grid, phase::Real)

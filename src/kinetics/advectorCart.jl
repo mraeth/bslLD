@@ -261,8 +261,8 @@ _check_chunks(T, chunks) =
 
 Backward-semi-Lagrangian shift by centred Lagrange interpolation of even
 stencil width `W`. The width is a dispatch parameter, so each `W` compiles to
-its own fully unrolled kernel. `W` must be even and at least 2. Boundaries are
-chosen with the `boundary` keyword of `advectX!` (`Periodic()` or `Mirror()`).
+its own fully unrolled kernel. `W` must be even and at least 2. It works with every
+boundary of the species (`Periodic()`, `Mirror()`, `PointMirror()`).
 """
 struct Lagrange{W}
     function Lagrange{W}() where {W}
@@ -315,8 +315,7 @@ end
 """
     Periodic()
 
-Wrap the stencil around the advected axis. The default, and the only condition
-the spectral path can represent. (Defined in PlasmaCore.)
+Wrap the stencil around the advected axis. The default. (Defined in PlasmaCore.)
 """
 Periodic
 
@@ -337,7 +336,8 @@ which is checked when the advection is set up.
 The mirror planes sit at the first and last grid node, `x[1]` and `x[end]`.
 `Grid` excludes the upper endpoint `etaMax` of x-axes, so for walls at `0` and
 `Lx` with `N` nodes `0:Δx:Lx`, pass `etaMax = Lx + Δx` with `Δx = Lx/(N-1)`
-(README, "Grid for a mirror domain"). (Defined in PlasmaCore.)
+(README, "Grid for a mirror domain"). Needs a `Lagrange` method. Set with the `boundary` of
+[`Kinetic`](@ref). (Defined in PlasmaCore.)
 """
 Mirror
 
@@ -354,10 +354,11 @@ Mirror
 end
 
 # Stencil node `i` of line `L` under `bc`, for the general sweep; `I0 + i*st` is the linear
-# index of node `i` for 1 <= i <= n. Periodic wraps. Mirror reads nodes outside 1:n from the
+# index of node `i` for 1 <= i <= n. Periodic wraps. The walls read nodes outside 1:n from the
 # halo buffer `hb[L, h]` filled by `mirror_halo_kernel!` (node 1-h at h, node n+h at H+h).
+const _Wall = Union{Mirror,PointMirror}
 @inline _sample_line(::Periodic, src, hb, L, I0, st, i, n) = @inbounds src[I0+mod1(i, n)*st]
-@inline function _sample_line(::Mirror, src, hb, L, I0, st, i, n)
+@inline function _sample_line(::_Wall, src, hb, L, I0, st, i, n)
     i < 1 && return @inbounds hb[L, 1-i]
     i > n && return @inbounds hb[L, size(hb, 2)÷2+i-n]
     return @inbounds src[I0+i*st]
@@ -631,7 +632,7 @@ end
 # (which made it 9-19x slower than periodic on GPU). `H = W/2 + ceil(smax)` halo nodes per
 # side cover every stencil for a cell shift of at most `smax` (a bound from the host
 # velocity grid and dt). Same arithmetic, in the same order, as the other kernels, so
-# results are bit-identical.
+# results are bit-identical. `PointMirror()` is the same sweep with the partner line at −x2 (`_partner_ixs`).
 
 # Upper bound of the cell shift of an x-sweep, from the extent of the velocity grid.
 _mirror_shift_bound(ctx::XShiftContext) =
@@ -639,21 +640,34 @@ _mirror_shift_bound(ctx::XShiftContext) =
 _mirror_halo(ctx, ::Val{W}) where {W} =
     W ÷ 2 + max(1, ceil(Int, _mirror_shift_bound(ctx) + 1e-9))
 
-# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P`,
+@inline _partner_ixs(::Mirror, ixs, sizes_x) = ixs
+@inline _partner_ixs(::PointMirror, ixs, sizes_x) =
+    Base.setindex(ixs, mod(1 - ixs[2], sizes_x[2]) + 1, 2)
+
+# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P` (at −x2 for a point mirror),
 # handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
 # thread touches either line. The thread first symmetrises the wall nodes of both lines,
 # f(x_b, v) <- (f(x_b, v) + f(x_b, R v)) / 2, in place, then copies the reflected nodes of
 # each line into the other's halo: left node 1-h is node min(1+h, N), right node N+h is
 # node max(N-h, 1) of the partner.
-@kernel function mirror_halo_kernel!(hb, src, ctx, ::Val{H}, ::Val{N}, st::Int) where {H,N}
+@kernel function mirror_halo_kernel!(
+    hb,
+    src,
+    ctx,
+    bc,
+    ::Val{H},
+    ::Val{N},
+    st::Int,
+) where {H,N}
     L = @index(Global, Linear)
     lsx, lsv = _line_sizes(ctx)
     ixs, ivs = index_1d_to_combined(L, lsx, lsv)
     fv = _flip_v(ctx, ivs)
-    P = index_combined_to_1d(ixs, fv, lsx, lsv)
+    ixp = _partner_ixs(bc, ixs, ctx.sizes_x)
+    P = index_combined_to_1d(ixp, fv, lsx, lsv)
     if L <= P
         A0 = _line_linear_index(ctx, ixs, ivs, 1) - st    # node j of line L at A0 + j*st
-        B0 = _line_linear_index(ctx, ixs, fv, 1) - st     # node j of line P at B0 + j*st
+        B0 = _line_linear_index(ctx, ixp, fv, 1) - st     # node j of line P at B0 + j*st
         @inbounds for i in (1, N)
             mean = (src[A0+i*st] + src[B0+i*st]) / 2
             src[A0+i*st] = mean
@@ -670,10 +684,17 @@ end
 
 # Symmetrise the wall nodes of `src` in place and fill the reflected halo of every line, for a
 # mirror sweep (tiled or general).
-function _mirror_halo!(plan, src, ctx, order::Val{W}) where {W}
+function _mirror_halo!(plan, src, ctx, order::Val{W}, bc) where {W}
     n = _line_length(ctx)
     nl = length(src) ÷ n
     H = _mirror_halo(ctx, order)
+    bc isa PointMirror &&
+        H > n - 1 &&
+        throw(
+            ArgumentError(
+                "Lagrange($W) with PointMirror(): the shift reaches $H nodes beyond the wall, the box has $n; reduce dt",
+            ),
+        )
     hb = _buffer!(plan, (:halo, H, nl)) do
         KernelAbstractions.allocate(plan.backend, eltype(src), nl, 2H)
     end
@@ -681,6 +702,7 @@ function _mirror_halo!(plan, src, ctx, order::Val{W}) where {W}
         hb,
         src,
         ctx,
+        bc,
         Val(H),
         Val(n),
         _line_stride(ctx);
@@ -778,7 +800,7 @@ function _tiled(ctx, order::Val{W}, bc, ::Type{T}) where {W,T}
     n = _line_length(ctx)
     W <= n || return false
     bc isa Periodic && return _tile_fits(T, n, W)
-    return bc isa Mirror &&
+    return bc isa _Wall &&
            ctx isa XShiftContext &&
            _line_stride(ctx) == 1 &&
            _tile_fits(T, n + 2 * _mirror_halo(ctx, order), W)
@@ -794,7 +816,7 @@ _shift_tables(plan, src, ctx, ::Val{W}) where {W} =
         )
     end
 
-# One Lagrange sweep of `src` into `dst`; `dst === src` is allowed only if `tiled`. For `Mirror`
+# One Lagrange sweep of `src` into `dst`; `dst === src` is allowed only if `tiled`. For a wall
 # it also symmetrises the wall nodes of `src` in place (see `mirror_halo_kernel!`).
 function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) where {W}
     exec = plan.backend
@@ -805,7 +827,7 @@ function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) w
     nkeys = _shift_nkeys(ctx)
     cells, wts = _shift_tables(plan, src, ctx, order)
     lagrange_key_setup_kernel!(exec)(cells, wts, ctx, order, nxtot; ndrange = nkeys)
-    hb = bc isa Mirror ? _mirror_halo!(plan, src, ctx, order) : nothing
+    hb = bc isa _Wall ? _mirror_halo!(plan, src, ctx, order, bc) : nothing
     if !tiled
         lagrange_cached_kernel!(exec)(
             dst,
@@ -821,7 +843,7 @@ function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) w
             nxtot;
             ndrange = length(src),
         )
-    elseif bc isa Mirror
+    elseif bc isa _Wall
         H = size(hb, 2) ÷ 2
         lagrange_tile_mirror_kernel!(exec, _TILE_WG)(
             dst,
@@ -1029,9 +1051,8 @@ function _advect!(f, plan, m::Fourier, ::Periodic, contexts, axes)
     return nothing
 end
 
-_advect!(f, plan, ::Fourier, bc, contexts, axes) = throw(
-    ArgumentError("$(typeof(bc)) boundaries need a Lagrange method; Fourier is periodic"),
-)
+_advect!(f, plan, ::Fourier, bc, contexts, axes) =
+    throw(ArgumentError("$(typeof(bc)) boundaries need a Lagrange method"))
 
 # Tiled sweeps run in place; the others ping-pong between `f.data` and the plan's work
 # buffer, so at most one copy back is made at the end. `tiled = false` forces the general
@@ -1054,6 +1075,16 @@ end
 
 # A mirror pairs v with -v by index, which is only the physical reflection when
 # the velocity axis is symmetric about zero.
+function _check_symmetric_axis(grid::CartGrid, d)
+    ax = grid.vaxes[d]
+    isapprox(first(ax) + last(ax), 0, atol = 1e-12 * max(abs(first(ax)), 1)) || throw(
+        ArgumentError(
+            "mirror boundaries need velocity axis $d symmetric about zero, " *
+            "got [$(first(ax)), $(last(ax))]",
+        ),
+    )
+    return nothing
+end
 function _check_mirror_axes(grid::CartGrid, dir::Int, ::Val{W}) where {W}
     n = length(grid.xaxes[dir])
     W ÷ 2 < n || throw(
@@ -1061,35 +1092,45 @@ function _check_mirror_axes(grid::CartGrid, dir::Int, ::Val{W}) where {W}
             "Lagrange half-stencil $(W ÷ 2) does not fit in axis $dir of length $n",
         ),
     )
-    for (d, ax) in enumerate(grid.vaxes)
-        isapprox(first(ax) + last(ax), 0, atol = 1e-12 * max(abs(first(ax)), 1)) || throw(
-            ArgumentError(
-                "mirror boundaries need velocity axis $d symmetric about zero, " *
-                "got [$(first(ax)), $(last(ax))]",
-            ),
-        )
-    end
+    foreach(d -> _check_symmetric_axis(grid, d), eachindex(grid.vaxes))
     return nothing
 end
 
+# `method` along the axes `dirs`, each with its boundary of the species.
 function _advect_x!(
     sp::DistSpecies,
     grid::CartGrid,
     simTime::SimulationTime,
     dirs,
     method,
-    boundary,
     vdirs = _default_vdirs(grid),
 )
     NX = length(grid.xaxes)
     all(in(1:NX), dirs) || throw(ArgumentError("advectX! direction $dirs out of 1:$NX"))
     _check_vdirs(grid, vdirs)
-    if boundary isa Mirror && method isa Lagrange
-        foreach(dir -> _check_mirror_axes(grid, dir, stencil_order(method)), dirs)
+    bcs = map(d -> sp.boundary[d], dirs)
+    if method isa Fourier && any(b -> b isa PointMirror, bcs)
+        _fused_advect_x!(sp, grid, (simTime,); vdirs, dirs)
+        return nothing
+    end
+    for (dir, b) in zip(dirs, bcs)
+        b isa _Wall &&
+            method isa Lagrange &&
+            _check_mirror_axes(grid, dir, stencil_order(method))
+        b isa PointMirror && _check_x1_grid(grid, b)
     end
     plan = _get_plan(sp.dist, grid)
-    contexts = (_x_context(sp, grid, simTime, dir, plan, vdirs) for dir in dirs)
-    _advect!(sp.dist, plan, method, boundary, contexts, dirs)
+    contexts = map(dir -> _x_context(sp, grid, simTime, dir, plan, vdirs), dirs)
+    if allequal(bcs)
+        _advect!(sp.dist, plan, method, first(bcs), contexts, dirs)
+    else
+        foreach(
+            (b, ctx, dir) -> _advect!(sp.dist, plan, method, b, (ctx,), (dir,)),
+            bcs,
+            contexts,
+            dirs,
+        )
+    end
     return nothing
 end
 
@@ -1100,46 +1141,41 @@ function _advect_v!(
     e::VectorField,
     dirs,
     method,
-    boundary,
     vdirs = _default_vdirs(grid),
 )
     NV = length(grid.vaxes)
     all(in(1:NV), dirs) || throw(ArgumentError("advectV! direction $dirs out of 1:$NV"))
     _check_vdirs(grid, vdirs)
-    boundary isa Periodic ||
-        throw(ArgumentError("mirror boundaries apply to spatial axes only, as in bsl6d"))
     plan = _get_plan(sp.dist, grid)
     contexts = (_v_context(sp, grid, simTime, e, dir, plan, vdirs) for dir in dirs)
-    _advect!(sp.dist, plan, method, boundary, contexts, length(grid.xaxes) .+ dirs)
+    _advect!(sp.dist, plan, method, Periodic(), contexts, length(grid.xaxes) .+ dirs)
     return nothing
 end
 
 """
-    advectX!(sp, grid, simTime; method = sp.method, boundary = Periodic(), vdirs)
+    advectX!(sp, grid, simTime; method = sp.method, vdirs)
     advectX!(sp, grid, simTime, dir; …)
-    advectV!(sp, grid, simTime, E; method = sp.method, boundary = Periodic(), vdirs)
+    advectV!(sp, grid, simTime, E; method = sp.method, vdirs)
     advectV!(sp, grid, simTime, E, dir; …)
 
 Streaming in x and kick by `E` in v, over `simTime.fraction_dt * simTime.dt` at the gyro-phase `simTime.phase`; the parts of a
 splitting step come from [`substep`](@ref) (`simTime` itself is the whole step at the phase of its start, first order with
-gyration). Without `dir` all axes are advected; for `Fourier` and two or more periodic x axes this is one FFT over all of them
+gyration). The boundaries of the x axes are those of the model (`boundary` of [`Kinetic`](@ref)); v is periodic. Without `dir`
+all axes are advected; for `Fourier` and two or more x axes this is one FFT over all of them
 (advectorFused.jl), equal to the sweeps along each axis to round-off (`chunks` has no effect there). A `FullDK` species takes
 neither `dir` nor keywords.
 """
-advectX!(
+function advectX!(
     sp::DistSpecies,
     grid::CartGrid,
     simTime::SimulationTime;
     method = sp.method,
-    boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-) = _advect_all_x!(sp, grid, simTime, method, boundary, vdirs)
-
-_advect_all_x!(sp, grid, simTime, method, boundary, vdirs) =
-    _advect_x!(sp, grid, simTime, 1:length(grid.xaxes), method, boundary, vdirs)
-function _advect_all_x!(sp, grid, simTime, method::Fourier, boundary::Periodic, vdirs)
-    length(grid.xaxes) == 1 &&             # one batched sweep; the fused streaming would loop over slices
-        return _advect_x!(sp, grid, simTime, 1:1, method, boundary, vdirs)
+)
+    NX = length(grid.xaxes)
+    # one x axis: one batched sweep; the fused streaming would loop over slices
+    (method isa Fourier && NX > 1 && !any(b -> b isa Mirror, sp.boundary)) ||
+        return _advect_x!(sp, grid, simTime, 1:NX, method, vdirs)
     _check_vdirs(grid, vdirs)
     _fused_advect_x!(sp, grid, (simTime,); vdirs)
     return nothing
@@ -1151,9 +1187,8 @@ advectX!(
     simTime::SimulationTime,
     dir::Int;
     method = sp.method,
-    boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-) = _advect_x!(sp, grid, simTime, dir:dir, method, boundary, vdirs)
+) = _advect_x!(sp, grid, simTime, dir:dir, method, vdirs)
 
 advectV!(
     sp::DistSpecies,
@@ -1161,9 +1196,8 @@ advectV!(
     simTime::SimulationTime,
     e::VectorField;
     method = sp.method,
-    boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-) = _advect_v!(sp, grid, simTime, e, 1:length(grid.vaxes), method, boundary, vdirs)
+) = _advect_v!(sp, grid, simTime, e, 1:length(grid.vaxes), method, vdirs)
 
 advectV!(
     sp::DistSpecies,
@@ -1172,6 +1206,5 @@ advectV!(
     e::VectorField,
     dir::Int;
     method = sp.method,
-    boundary = Periodic(),
     vdirs = _default_vdirs(grid),
-) = _advect_v!(sp, grid, simTime, e, dir:dir, method, boundary, vdirs)
+) = _advect_v!(sp, grid, simTime, e, dir:dir, method, vdirs)

@@ -8,7 +8,7 @@ This package is a testing ground for numerical methods intended for [BSL6D](http
 
 - **Grid systems**: Cartesian and polar coordinate support
 - **Distribution functions**: 1D1v, 1D2v, and 2D2v phase-space configurations
-- **Advection**: Fourier (default) or arbitrary-order Lagrange interpolation, selected per call via `method = Lagrange(W)`, with periodic or mirror (specular wall) boundaries; polar advection uses splines (Dierckx)
+- **Advection**: Fourier (default) or arbitrary-order Lagrange interpolation, selected per call via `method = Lagrange(W)`, with periodic, mirror (specular wall) or point-mirror boundaries; polar advection uses splines (Dierckx)
 - **Field solvers**: electrostatic (Poisson), Darwin/hybrid-kinetic (DK), and vacuum Maxwell — see [Field Solvers](#field-solvers) below
 - **Optional GPU acceleration**: KernelAbstractions-based kernels, switchable at runtime via a CUDA weak dependency
 
@@ -76,13 +76,13 @@ species also needs `advectExB!` for its E×B push and `apply_filters!(sp, dt)` a
 ### Interpolation method
 
 `advectX!`/`advectV!` take a `method` keyword, by default the `method` of the species (`Kinetic(grid; method)`). `advectX!`
-without a direction advects all x axes; with `Fourier` and two or more periodic x axes that is one FFT over all of them, equal
+without a direction advects all x axes; with `Fourier` and two or more x axes that is one FFT over all of them, equal
 to the sweeps along each axis to round-off, faster, and with a buffer of one slice of `f` (`chunks` has no effect there).
 
 - `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
   chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
   `f` less at `n = 8`, somewhat slower on small arrays); the result is the same to round-off.
-- `Lagrange(W)`: centred Lagrange stencil of even width `W ≥ 2`; required for non-periodic boundaries.
+- `Lagrange(W)`: centred Lagrange stencil of even width `W ≥ 2`; required for `Mirror()` boundaries.
 
 ```julia
 bslLD.advectX!(f, grid, simTime; method = bslLD.Lagrange(24))
@@ -114,30 +114,48 @@ bslLD.advectX!(f, grid, simTime, 2; vdirs = (2,))
 ```
 
 `vdirs` must hold `NV` distinct directions in 1:3 (a tuple, so that it reaches the GPU kernels); anything
-else raises an `ArgumentError`. It combines with `method` and `boundary`.
+else raises an `ArgumentError`. It combines with `method` and the boundaries of the species.
 
 ### Boundary conditions
 
-`advectX!` takes `boundary = Periodic()` (default) or `Mirror()`, a specular wall at the first and
-last grid node of each spatial axis:
+The boundaries belong to the model: `Kinetic` and `FullDK` take `boundary`, one per x direction (or one for all directions;
+default `Periodic()`), and every operation takes them from the species. Velocity axes are periodic.
 
 ```julia
-bslLD.advectX!(f, grid, simTime; method = bslLD.Lagrange(8), boundary = bslLD.Mirror())
-bslLD.advectX!(f, grid, simTime, 1; method = bslLD.Lagrange(8), boundary = bslLD.Mirror())  # one direction
+P, lag = bslLD.Periodic(), bslLD.Lagrange(8)
+ions = bslLD.Species(bslLD.Kinetic(grid; boundary = (bslLD.Mirror(), P), method = lag); q = 1.0, m = 1.0)   # 2 x axes
+ions = bslLD.Species(bslLD.Kinetic(grid; boundary = (bslLD.PointMirror(), P, P)); q = 1.0, m = 1.0)         # 3 x axes
+bslLD.advectX!(ions, grid, simTime)      # all directions, each with its boundary
+bslLD.advectX!(ions, grid, simTime, 1)   # one direction
 ```
+
+`Mirror()`: a specular wall at the first and last grid node of the axis.
 
 - At the wall, particles are reflected with the velocity components the reflection reverses: with
   `B` along `grid.Bdir`, a wall perpendicular to `B` reverses both gyration-plane velocities, a wall
   along `B` the field-aligned one. The wall nodes are symmetrised, `f(x_b, v) == f(x_b, R v)`.
 - Mass is conserved to roundoff in the reflecting-domain norm (half weight on the two wall nodes);
   the plain sum over grid points drifts at `O(Δx²)`.
-- `Mirror()` needs a `Lagrange` method, applies to spatial axes only (`advectV!` is periodic), and
-  needs velocity axes symmetric about zero. All three are checked.
+- `Mirror()` needs a `Lagrange` method and velocity axes symmetric about zero. Both are checked.
+
+`PointMirror()`: walls at the first and last x1 node with the image `(x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥)`, the rotation by
+π about the wall line around `b̂ = x̂3`.
+
+- It is a symmetry of the magnetised dynamics: the half box with these walls has the same states as the point-symmetric states
+  of the periodic box of twice the length. All arrays (f, moments, φ, E) are on the half box; operations that couple x1 nodes
+  extend to the doubled box internally.
+- On x1 only, with all other directions periodic (at least x2, with a node at 0), `b̂ = x̂3`, and v⊥ axes symmetric about zero.
+- Free streaming is exact with `Fourier()` (three velocity axes). `Lagrange(W)` interpolates.
+- Supported by the charge-form step (below) and by `FullDK`. The other field solvers are periodic.
+- Sums over x1 (particle numbers, energies) need weight 1/2 on the two wall nodes.
+
+Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: replace `advectX!(f, …; boundary = Mirror())` by the
+`boundary` of the model (`Kinetic(…; boundary)`, or `Distribution(…; boundary, method)`).
 
 #### Grid for a mirror domain
 
 `Grid` excludes the upper bound `etaMax` from x-axes (the periodic convention) and includes it in
-v-axes. For walls at `0` and `Lx` on the `N` nodes `0, Δx, …, Lx`, pass `etaMax = Lx + Δx` with
+v-axes. For walls (`Mirror()` or `PointMirror()`) at `0` and `Lx` on the `N` nodes `0, Δx, …, Lx`, pass `etaMax = Lx + Δx` with
 `Δx = Lx/(N-1)`:
 
 ```julia
@@ -176,12 +194,13 @@ sol = bslLD.solve_fields(bslLD.Moments(rho), grid, bslLD.PoissonSolver())
 Ex  = sol.E[1]   # ScalarField
 ```
 
-### Electrostatic charge form (implicit E×B, periodic)
+### Electrostatic charge form (implicit E×B)
 
 `step_es_charge_form!(species, sol, grid, solver, simTime; damping_rate, corrections)` advances kinetic species and one
 drift-kinetic species by an X–C–X step with quasineutrality, including the polarisation density of the drift species,
 imposed at t^{n+1}. The E×B response of the drift species is in the stage operator (implicit), which removes the
-fast-wave limit on Δt. Fields are periodic in x and y (and z); x1 may carry an arbitrary profile n₀(x1).
+fast-wave limit on Δt. x1 may carry an arbitrary profile n₀(x1). The fields are periodic, or have point-mirror walls along x1:
+the solver takes the boundaries from the species, which must agree (`Mirror()` is refused).
 
 ```julia
 el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, 3/2-padded
@@ -206,7 +225,9 @@ end
 - `step_es_charge_form!(…; merge_free = true)` fuses the free streamings of this step and the next (faster) and leaves the ion f
   half a free step ahead: use it only on steps after which f is not read (`merge_free = !output`). φ, E and the electrons are at
   t^{n+1} in any case, and the last step of `simTime` is never merged. Only ions with the method `Fourier` are merged.
-- Runs on the backend of the field arrays (CPU, CUDA, AMDGPU). Walls come with the point-mirror boundary (separate).
+- Walls: `boundary = (PointMirror(), Periodic(), Periodic())` on both `Kinetic` and `FullDK`, on the half-box grid (above); `T_e`,
+  `background`, `adiabatic`, φ and E are then on the half box too. Kinetic ions with `Lagrange` need `ion_response = :push`.
+- Runs on the backend of the field arrays (CPU, CUDA, AMDGPU).
 
 ### Darwin / hybrid-kinetic (EM, low-frequency)
 
@@ -282,6 +303,7 @@ bslLD/
 │   │   ├── moment_response.jl         # moment responses of a distribution
 │   │   ├── exbBracketCart.jl          # E×B bracket (Cartesian)
 │   │   ├── interpolation.jl           # arbitrary-order Lagrange weights (uniform grid)
+│   │   ├── boundaries.jl              # PointMirror, boundaries of a model, extension to the doubled box
 │   │   ├── species.jl                 # Species (mass, charge, model), Kinetic
 │   │   ├── advectorCart.jl            # BSL advection (Cartesian, KernelAbstractions)
 │   │   ├── advectorFused.jl           # streaming over all x axes in one FFT (advectX! without a direction, merge_free)

@@ -49,24 +49,38 @@ Species
 
 # Full-orbit kinetic model (gyration in the rotating frame of the advectors).
 """
-    Kinetic(grid; method = Fourier())
-    Kinetic(dist; method = Fourier())
+    Kinetic(grid; boundary = Periodic(), method = Fourier())
+    Kinetic(dist; boundary = Periodic(), method = Fourier())
 
 Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with the gyration in
-the rotating frame of the advectors. `method`: the default method of `advectX!` and
-`advectV!`, e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`. `Kinetic(grid)` allocates f = 0 on the
+the rotating frame of the advectors. `Kinetic(grid)` allocates f = 0 on the
 active backend, to be filled through the species: `sp.data .= backend_array(f)`.
+
+- `boundary`: the boundary of each x direction, a tuple like `(PointMirror(), Periodic(), Periodic())`, or one for all
+  directions: `Periodic()`, [`Mirror()`](@ref Mirror) (needs `method = Lagrange(W)`) or [`PointMirror()`](@ref PointMirror) (along
+  x1 only, the others periodic).
+- `method`: the default method of `advectX!` and `advectV!`, e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`.
 """
-struct Kinetic{DG<:DistributionGrid,MT} <: DistributionModel
+struct Kinetic{DG<:DistributionGrid,B<:Tuple,MT} <: DistributionModel
     dist::DG
+    boundary::B
     method::MT
+    function Kinetic(dist::DistributionGrid{DT,NX}, boundary, method) where {DT,NX}
+        b = _x_boundaries(boundary, NX)
+        method isa Fourier &&
+            any(a -> a isa Mirror, b) &&
+            throw(ArgumentError("Mirror() boundaries need method = Lagrange(W)"))
+        return new{typeof(dist),typeof(b),typeof(method)}(dist, b, method)
+    end
 end
-Kinetic(dist::DistributionGrid; method = Fourier()) = Kinetic(dist, method)
-function Kinetic(grid::Grid; method = Fourier())
+Kinetic(dist::DistributionGrid; boundary = Periodic(), method = Fourier()) =
+    Kinetic(dist, boundary, method)
+function Kinetic(grid::Grid; boundary = Periodic(), method = Fourier())
     NX, NV = length(grid.xaxes), length(grid.vaxes)
+    _check_x1_grid(grid, _x_boundaries(boundary, NX)[1])
     sf = ScalarField(zeros(Tuple(length.((grid.xaxes..., grid.vaxes...)))))
     ID = grid isa CartGrid ? Cart : Polar
-    return Kinetic(DistributionGridImpl{NX,NV,ID,typeof(sf)}(sf); method)
+    return Kinetic(DistributionGridImpl{NX,NV,ID,typeof(sf)}(sf); boundary, method)
 end
 
 function Species(m::Real, q::Real, model::AbstractModel)
@@ -101,5 +115,6 @@ gyro_frequency(s::Species, grid::Grid) = abs(s.q) / s.m * grid.b0
 @inline gyro_angle(s::Species, phase) = s.q / s.m * phase
 
 import PlasmaCore: backend_copy
-backend_copy(model::Kinetic) = Kinetic(backend_copy(model.dist), model.method)
+backend_copy(model::Kinetic) =
+    Kinetic(backend_copy(model.dist), model.boundary, model.method)
 backend_copy(sp::Species) = Species(sp.m, sp.q, backend_copy(getfield(sp, :model)))

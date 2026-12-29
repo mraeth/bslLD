@@ -38,12 +38,16 @@ _reldiff(a, b) = norm(a .- b) / max(norm(b), floatmin())
 _host(a) = Array(a)
 
 # Two ES charge-form steps in 3x3v (kinetic ions by the moment predictor, FullDK electrons with T_e(x1) and both filters, GMRES
-# stage solves with a reused preconditioner, merged free streaming): the potential, the ion f and the electron F.
-function _backend_es_steps()
-    L, N, Nv, vm = (40.0, 40.0, 300.0), (8, 6, 4), 10, 6.0
+# stage solves with a reused preconditioner, merged free streaming): the potential, the ion f and the electron F. With periodic
+# x, or with point-mirror walls on the first and last x1 node.
+function _backend_es_steps(walls)
+    L, N, Nv, vm = (40.0, 40.0, 300.0), (walls ? 9 : 8, 6, 4), 10, 6.0
+    boundary =
+        (walls ? bslLD.PointMirror() : bslLD.Periodic(), bslLD.Periodic(), bslLD.Periodic())
+    k1 = (walls ? π : 2π) / L[1]
     grid = bslLD.Grid(
         [zeros(3); fill(-vm, 3)],
-        [L...; fill(vm, 3)],
+        [walls ? L[1] * N[1] / (N[1] - 1) : L[1]; L[2:3]...; fill(vm, 3)],
         [N...; fill(Nv, 3)],
         3,
         1.0,
@@ -54,24 +58,23 @@ function _backend_es_steps()
     M = exp.(-v .^ 2 ./ 2)
     M ./= sum(M) * grid.delta[4]
     f = [
-        exp(0.2 * sin(2π * (x1 + b) / L[1])) * Ma * Mb * Mc for
+        exp(0.2 * cos(k1 * (x1 + b))) * Ma * Mb * Mc for
         x1 in x, _ in y, _ in z, Ma in M, (b, Mb) in zip(v, M), Mc in M
     ]
-    ions = bslLD.Species(bslLD.Kinetic(grid); q = 1.0, m = 1.0)
+    ions = bslLD.Species(bslLD.Kinetic(grid; boundary); q = 1.0, m = 1.0)
     ions.data .= bslLD.backend_array(f)
     ne =
         _host(bslLD.compute_density(ions.dist, grid).data) .* [
             1 +
-            1e-5 *
-            cos(2π * y2 / L[2] + 0.3) *
-            sin(2π * x1 / L[1]) *
-            (1 + 0.5cos(2π * z3 / L[3])) for x1 in x, y2 in y, z3 in z
+            1e-5 * cos(2π * y2 / L[2] + 0.3) * sin(k1 * x1) * (1 + 0.5cos(2π * z3 / L[3]))
+            for x1 in x, y2 in y, z3 in z
         ]
     el = bslLD.Species(
         bslLD.FullDK(
             grid,
             bslLD.backend_array(ne);
-            T_e = x1 -> 1 + 0.2cos(2π * x1 / L[1]),
+            T_e = x1 -> 1 + 0.2cos(k1 * x1),
+            boundary,
             Nv = 15,
             vfilter = (36, 36),
             kyfilter = (0.5, 0.3, 2),
@@ -94,10 +97,11 @@ function _backend_es_steps()
         )
         bslLD.advance!(simTime, grid)
     end
+    name = walls ? "es walls" : "es"
     return Dict(
-        "es φ" => _host(sol.phi.data),
-        "es ion f" => _host(ions.dist.data),
-        "es electron F" => _host(el.dist.data),
+        "$name φ" => _host(sol.phi.data),
+        "$name ion f" => _host(ions.dist.data),
+        "$name electron F" => _host(el.dist.data),
     )
 end
 
@@ -130,6 +134,32 @@ function _backend_cases()
     n = bslLD._fused_advect_x!(sp, grid, (t1, t2))
     out["fused f"] = _host(sp.dist.data)
     out["fused density"] = _host(n)
+    # Point-mirror walls: the Fourier push (all axes, x1 alone), the Lagrange sweep, a merged pair, the E×B push.
+    P = bslLD.Periodic()
+    W = (bslLD.PointMirror(), P, P)
+    function walled(method = bslLD.Fourier())
+        s = kinetic_species(grid)
+        return bslLD.Species(bslLD.Kinetic(s.dist; boundary = W, method); q = 1.0, m = 1.0)
+    end
+    for method in (bslLD.Fourier(), bslLD.Lagrange(4)), dirs in ((), (1,))
+        s = walled(method)
+        bslLD.advectX!(s, grid, t, dirs...)
+        out["walls $method $dirs f"] = _host(s.data)
+    end
+    s = walled()
+    out["walls fused density"] = _host(bslLD._fused_advect_x!(s, grid, (t1, t2)))
+    out["walls fused f"] = _host(s.data)
+    n = 1 .+ circshift(φ.data, (1, 0, 0)) .^ 2           # not a function of φ, whose bracket would vanish
+    for dealias in (bslLD.Collocation(), bslLD.Padded(chunks = 4))
+        s = bslLD.Species(
+            bslLD.FullDK(grid, n; T_e = 1.0, Nv = 6, boundary = W);
+            q = -1.0,
+            m = 1.0,
+        )
+        F0 = _host(s.data)
+        bslLD.exb_rk4!(s, φ, s.grid, 0.5; dealias)
+        out["walls exb_rk4 $dealias ΔF"] = _host(s.data) .- F0
+    end
     # Moments.
     sp = kinetic_species(grid)
     out["density"] = Array(bslLD.compute_density(sp.dist, grid).data)
@@ -140,7 +170,7 @@ function _backend_cases()
         out["current $a"] = Array(J[a].data)
         out["moments_at J$a"] = Array(Jφ[a])
     end
-    merge!(out, _backend_es_steps())
+    merge!(out, _backend_es_steps(false), _backend_es_steps(true))
     return out
 end
 

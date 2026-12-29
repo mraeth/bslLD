@@ -15,16 +15,20 @@
 # truncated at |α| = order: relative error ≈ (kτ)⁴/8 at order 3 and 4, (kτ)⁶/48 at order 5 for f^* near a Maxwellian
 # (odd moments small); all x axes spectrally: one batched FFT of the M**_α and one inverse.
 #
+# Point-mirror walls along x1 (`PointMirror()`): the moments, the kick and the density are on the half box; the streaming series
+# extends M**_α to the doubled box with its parity (−1)^{p+q} (u⊥ → −u⊥ under the image) and restricts the density.
+#
 # The moments are one matrix product of f^* with the weights u^α (on an H100 1 % of the cost of one X(dt/2)), packed as
 # (points, monomials); everything else is on spatial arrays.
 
 _ep_monomials(order) = [(p, q, m - p - q) for m = 0:order for p = m:-1:0 for q = (m-p):-1:0]
 
-struct _MomentPredictor{B,T}
+struct _MomentPredictor{B,T,BC}
     M::B                             # the moments M_α of f^* in u, packed as (points, monomials), on the backend
     Rd::SMatrix{3,3,Float64,9}       # R(−δ)
     s::Float64                       # eas dt
     t::T                             # constant tables of the kick and the streaming series (`_ep_tables`)
+    boundary::BC                     # of x1
 end
 
 # Moments ∫ u^α f dw of a kinetic species, b̂ = x̂3, for the monomials α in `mons`, with u = R(−eas phase) w, packed as
@@ -69,12 +73,14 @@ function _moment_predictor(
     p½ = substep(simTime, grid, 0, 1).phase             # of the kick
     p¾ = substep(simTime, grid, 1 / 2, 1).phase         # of the second X(dt/2)
     vτ = thermal_velocity(sp) * dt / 2
-    key = (:moment_tables, typeof(f), size(f), Tuple(grid.delta), order, vτ)
+    b1 = sp.boundary[1]
+    key = (:moment_tables, typeof(f), size(f), Tuple(grid.delta), order, vτ, b1)
     return _MomentPredictor(
         _ep_moments(sp, grid, p¾, _ep_monomials(order)),
         R(grid.Bdir, -gyro_angle(sp, p¾ - p½)),
         electric_acceleration_scale(sp) * dt,
-        get!(() -> _ep_tables(f, grid, _ep_monomials(order), vτ), cache, key),
+        get!(() -> _ep_tables(f, grid, _ep_monomials(order), vτ, b1), cache, key),
+        b1,
     )
 end
 
@@ -87,8 +93,9 @@ _moment_predictor(sp, grid, simTime, solver::ESChargeForm) =
 #   ptr, js, cs, g   the kick M**_k = Σ_n c_n d^γ_n M_{j_n}: per monomial k the terms ptr[k] … ptr[k+1] − 1 with the source
 #                    monomial j, the coefficient c and the exponents γ;
 #   lower            per axis l, (the column of the monomial α − e_l, the factor α_l): ∂M**_α/∂d_l = α_l M**_{α−e_l};
-#   S                per x axis the factor (−vτ i k)^p/p! of the streaming series, shaped to broadcast against (k, monomials).
-function _ep_tables(f, grid, mons, vτ)
+#   S                per x axis the factor (−vτ i k)^p/p! of the streaming series, shaped to broadcast against (k, monomials);
+#   parity           of M**_α under the point mirror, per index (x3, monomial).
+function _ep_tables(f, grid, mons, vτ, boundary)
     idx = Dict(α => j for (j, α) in enumerate(mons))
     ptr, js, cs, g = Int32[1], Int32[], Float64[], NTuple{3,Int32}[]
     for α in mons
@@ -109,14 +116,15 @@ function _ep_tables(f, grid, mons, vτ)
         )
     end
     nx = length(grid.xaxes)
-    x = zeros(Tuple(length.(grid.xaxes)))
+    x = zeros(_x1_nodes(length(grid.xaxes[1]), boundary), length.(grid.xaxes)[2:end]...)
     S = ntuple(3) do d
         k = d <= nx ? spectral_wavenumbers(x, grid, d) : zeros(1)     # no x3 axis: k = 0
         s = [(-vτ * im * κ)^α[d] / factorial(α[d]) for κ in k, α in mons]
         up(reshape(s, ntuple(i -> i == d ? length(k) : 1, nx)..., :))
     end
     gs = ntuple(l -> up(getindex.(g, l)), 3)
-    return (; ptr = up(ptr), js = up(js), cs = up(cs), g = gs, lower, S)
+    parity = up(repeat([(-1.0)^(p + q) for (p, q, _) in mons]; inner = size(x, 3)))
+    return (; ptr = up(ptr), js = up(js), cs = up(cs), g = gs, lower, S, parity)
 end
 
 @inline _ep_pw(x, n) = (y = one(x); for _ = 1:n
@@ -164,9 +172,11 @@ end
 # The density Σ_α S_α ∂^α K_α from the packed kicked moments K.
 function _ep_stream(P::_MomentPredictor, K, xs)
     nx = length(xs)
-    K̂ = _planned_fft(complex(reshape(K, xs..., :)), 1:nx)
+    Kx = _extended(reshape(K, xs..., :), P.boundary, P.t.parity)
+    K̂ = _planned_fft(complex(Kx), 1:nx)
     K̂ .*= .*(P.t.S...)
-    return real(_planned_fft(dropdims(sum(K̂; dims = nx + 1); dims = nx + 1), 1:nx, true))
+    n = _planned_fft(dropdims(sum(K̂; dims = nx + 1); dims = nx + 1), 1:nx, true)
+    return real.(_half(n, P.boundary))
 end
 
 """
