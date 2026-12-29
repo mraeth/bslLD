@@ -136,17 +136,19 @@ bslLD.advectX!(ions, grid, simTime, 1)   # one direction
   along `B` the field-aligned one. The wall nodes are symmetrised, `f(x_b, v) == f(x_b, R v)`.
 - Mass is conserved to roundoff in the reflecting-domain norm (half weight on the two wall nodes);
   the plain sum over grid points drifts at `O(Δx²)`.
-- `Mirror()` needs a `Lagrange` method and velocity axes symmetric about zero. Both are checked.
+- `Mirror()` needs a `Lagrange` method, velocity axes symmetric about zero (those that the wall reverses), and shifts that
+  do not reach beyond the opposite wall. All three are checked.
 
 `PointMirror()`: walls at the first and last x1 node with the image `(x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥)`, the rotation by
 π about the wall line around `b̂ = x̂3`.
 
-- It is a symmetry of the magnetised dynamics: the half box with these walls has the same states as the point-symmetric states
-  of the periodic box of twice the length. All arrays (f, moments, φ, E) are on the half box; operations that couple x1 nodes
-  extend to the doubled box internally.
-- On x1 only, with all other directions periodic (at least x2, with a node at 0), `b̂ = x̂3`, and v⊥ axes symmetric about zero.
+- It is a symmetry of the magnetised dynamics: this half box has the point-symmetric states of the periodic box of twice
+  the length. All arrays (f, moments, φ, E, profiles) are on the half box; the doubled box is internal.
+- On x1 only, with all other directions periodic (at least x2), `b̂ = x̂3`, and v⊥ axes symmetric about zero. x2 is
+  reflected about its first node.
 - Free streaming is exact with `Fourier()` (three velocity axes). `Lagrange(W)` interpolates.
-- Supported by the charge-form step (below) and by `FullDK`. The other field solvers are periodic.
+- Supported by the charge-form step (below) and by `FullDK`. The other field solvers are periodic: `init_fields` refuses
+  species with walls, but `solve_fields` sees only the moments, not the boundaries, and takes a half box as periodic.
 - Sums over x1 (particle numbers, energies) need weight 1/2 on the two wall nodes.
 
 Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: replace `advectX!(f, …; boundary = Mirror())` by the
@@ -225,8 +227,7 @@ end
 - `step_es_charge_form!(…; merge_free = true)` fuses the free streamings of this step and the next (faster) and leaves the ion f
   half a free step ahead: use it only on steps after which f is not read (`merge_free = !output`). φ, E and the electrons are at
   t^{n+1} in any case, and the last step of `simTime` is never merged. Only ions with the method `Fourier` are merged.
-- Walls: `boundary = (PointMirror(), Periodic(), Periodic())` on both `Kinetic` and `FullDK`, on the half-box grid (above); `T_e`,
-  `background`, `adiabatic`, φ and E are then on the half box too. Kinetic ions with `Lagrange` need `ion_response = :push`.
+- Walls: `boundary = (PointMirror(), Periodic(), Periodic())` on both `Kinetic` and `FullDK` (see Boundary conditions).
 - Runs on the backend of the field arrays (CPU, CUDA, AMDGPU).
 
 ### Darwin / hybrid-kinetic (EM, low-frequency)

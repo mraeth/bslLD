@@ -19,12 +19,11 @@
 # k∥ v_t dt ~ 1. After the step φ^{n+1} solves quasineutrality of the new state. The E×B term is the 3/2-padded
 # product, as in the push of FullDK.
 #
-# Geometry: b̂ = x̂3; all x axes periodic, or point-mirror walls along x1 (the boundaries of the species). With walls φ, the
-# densities and the GMRES vectors are on the half box; whatever couples x1 nodes (the transforms over all x axes, the x1
-# matrices, the E×B product) extends its argument to the doubled periodic box and restricts the result (boundaries.jl): φ and
-# the densities are even under the point mirror, ∂1φ and ∂2φ odd. The operators with the densities n(x) are applied pseudo-spectrally and solved by
-# GMRES, preconditioned with the operators of n̄(x1), the average over x2 (and x3): one dense x1 matrix per (k2, k3), built on
-# the host. The solve runs on the backend of `sol.phi`.
+# Geometry: b̂ = x̂3; all x axes periodic, or point-mirror walls along x1 (the boundaries of the species). With walls,
+# whatever couples x1 nodes (the transforms over all x axes, the x1 matrices, the E×B product) works on the doubled box
+# (boundaries.jl); φ and the densities are even under the image, ∂1φ and ∂2φ odd. The operators with the densities n(x)
+# are applied pseudo-spectrally and solved by GMRES, preconditioned with the operators of n̄(x1), the average over x2
+# (and x3): one dense x1 matrix per (k2, k3), built on the host. The solve runs on the backend of `sol.phi`.
 
 """
     ESChargeForm(; background = nothing, adiabatic = nothing, rtol = 1e-6, ion_response = :moments,
@@ -33,8 +32,7 @@
 Electrostatic quasineutral charge-form solve with the polarisation density of the single drift species, for
 [`step_es_charge_form!`](@ref). The defaults are the values of the nonlinear production runs.
 
-The boundaries of φ are those of the species, which must agree: periodic, or `PointMirror()` along x1 with everything on the half box
-(then a kinetic species with a `Lagrange` method needs `ion_response = :push`).
+The boundaries of φ are those of the species, which must agree: periodic, or `PointMirror()` along x1.
 
 - `background`: a fixed charge density (array of the spatial shape), e.g. immobile ions with only a drift species.
 - `adiabatic = (n = n0, T = T)` (vectors along x1): Boltzmann ions of charge 1 that are not a species, n_i = n0 (1 − φ/T) with
@@ -96,8 +94,9 @@ _on(like, a::AbstractArray) = copyto!(similar(like, eltype(a), size(a)), a)
 # The solve is restricted to the modes `mask`: no Nyquist modes (null space of the even-N spectral derivatives), and no
 # k1 = k2 = 0 modes, where the polarisation density does not fix φ, unless Boltzmann ions do (`fixed_kperp0`).
 # With point-mirror walls all of it is the geometry of the doubled box (N1 ↦ 2N1 − 2 nodes).
-struct _ESGeometry{B,IK,MK,RP}
+struct _ESGeometry{B,WT,IK,MK,RP}
     boundary::B                      # of x1
+    weight::WT                       # of the stored x1 nodes in inner products: 1/2 on walls, else 1 (backend)
     nx::Int
     ik::IK                           # i k_d along each x axis, Nyquist zero, shaped to broadcast (backend)
     mask::MK                         # 1 on the solved modes, 0 elsewhere (backend)
@@ -111,8 +110,8 @@ end
 """
     _es_geometry(grid, like = zeros(…); fixed_kperp0 = false, boundary = Periodic())
 
-Geometry of the ES solve with the x1 boundary `boundary`; its backend arrays live on the backend of `like`, an array of the
-spatial shape.
+Geometry of the ES solve with the x1 boundary `boundary`; its backend arrays live on the backend of `like`, an array of
+the spatial shape.
 """
 function _es_geometry(
     grid::Grid,
@@ -123,7 +122,8 @@ function _es_geometry(
     grid.Bdir == 3 || throw(ArgumentError("ESChargeForm needs b̂ = x̂3 (Bdir = 3)"))
     nx = ndims(like)
     2 <= nx <= 3 || throw(ArgumentError("ESChargeForm needs 2 or 3 spatial axes, got $nx"))
-    _check_x1_grid(grid, boundary)
+    weight = ones(size(like, 1))
+    boundary isa PointMirror && (weight[[1, end]] .= 1 / 2)
     L1 =
         boundary isa PointMirror ? 2 * (size(like, 1) - 1) * grid.delta[1] :
         grid.max[1] - grid.min[1]
@@ -150,6 +150,7 @@ function _es_geometry(
     end
     return _ESGeometry(
         boundary,
+        _on(like, weight),
         nx,
         ik,
         _on(like, mask),
@@ -162,12 +163,7 @@ function _es_geometry(
 end
 
 # The geometry of a solver, kept in its cache; `boundary` as from `_es_boundary`.
-function _es_geometry(
-    grid::Grid,
-    like::AbstractArray,
-    solver::ESChargeForm,
-    boundary = Periodic(),
-)
+function _es_geometry(grid::Grid, like::AbstractArray, solver::ESChargeForm, boundary)
     key = (:geometry, typeof(like), size(like), Tuple(grid.min), Tuple(grid.max), boundary)
     return get!(solver.cache, key) do
         _es_geometry(grid, like; fixed_kperp0 = solver.adiabatic !== nothing, boundary)
@@ -177,7 +173,7 @@ end
 # The x1 boundary of the solve, from the species: they must agree. A model without boundaries (a fluid) is periodic.
 _model_boundary(sp, nx) =
     hasproperty(getfield(sp, :model), :boundary) ? sp.boundary : ntuple(_ -> Periodic(), nx)
-function _es_boundary(species, grid::Grid, solver::ESChargeForm)
+function _es_boundary(species, grid::Grid)
     bs = map(sp -> _model_boundary(sp, length(grid.xaxes)), collect(species))
     allequal(bs) || throw(
         ArgumentError(
@@ -187,16 +183,7 @@ function _es_boundary(species, grid::Grid, solver::ESChargeForm)
     any(b -> b isa Mirror, first(bs)) && throw(
         ArgumentError("ESChargeForm supports Periodic() and PointMirror(), not Mirror()"),
     )
-    b1 = first(bs)[1]
-    b1 isa PointMirror &&
-        solver.ion_response === :moments &&
-        any(sp -> sp isa KineticSpecies && !(sp.method isa Fourier), species) &&
-        throw(
-            ArgumentError(
-                "a Lagrange species with PointMirror() needs ESChargeForm(ion_response = :push)",
-            ),
-        )
-    return b1
+    return first(bs)[1]
 end
 
 # Periodic spectral differentiation matrix on N nodes (N even) of a period L.
@@ -221,8 +208,8 @@ function _planned_fft(a, dims, inverse::Bool = false)
     return p * a
 end
 
-# Transforms of real arrays over all x axes (from and to the stored x1 nodes; `parity` of `a` under the point mirror), and
-# over x2 (and x3) only (the index of the n̄ operators).
+# Transforms of real arrays over all x axes (from and to the stored x1 nodes; `parity` of `a` under the point mirror),
+# and over x2 (and x3) only (the index of the n̄ operators).
 _es_fftx(a, g::_ESGeometry, parity = 1) =
     _planned_fft(complex(_extended(a, g.boundary, parity)), 1:g.nx)
 _es_ifftx(a, g::_ESGeometry) = real.(_half(_planned_fft(a, 1:g.nx, true), g.boundary))
@@ -232,9 +219,8 @@ _es_mean_x(a, g::_ESGeometry) = vec(sum(a; dims = 2:g.nx)) ./ prod(size(a)[2:g.n
 
 _es_project(a, g::_ESGeometry) = _es_ifftx(g.mask .* _es_fftx(a, g), g)
 
-# E = −∇φ, three components.
-# (periodic x without a geometry `g`)
-function es_field(φ::AbstractArray, grid::Grid, g::_ESGeometry = _es_geometry(grid, φ))
+# E = −∇φ, three components, with the boundary of the geometry `g`.
+function es_field(φ::AbstractArray, grid::Grid, g::_ESGeometry)
     φ̂ = _es_fftx(φ, g)
     return VectorField([
         ScalarField(d <= g.nx ? _es_ifftx(-g.ik[d] .* φ̂, g) : zero(φ)) for d = 1:3
@@ -292,8 +278,8 @@ _fixed_charge(s::ESChargeForm, g) =
 
 # --- n̄ operators (preconditioners) ----------------------------------
 
-# (A, P) of the header with n̄(x1) at the indices g.reps, as host arrays (N1, N1, indices), N1 the nodes of g (the doubled box for a
-# point mirror, with the vectors along x1 extended evenly).
+# (A, P) of the header with n̄(x1) at the indices g.reps, as host arrays (N1, N1, indices), N1 the nodes of g (the
+# doubled box for a point mirror, with the vectors along x1 extended evenly).
 function _es_operators(species, grid, solver::ESChargeForm, g::_ESGeometry, dt)
     drift = _drift_species(species)
     D, N1 = g.D, size(g.D, 1)
@@ -346,8 +332,8 @@ function _es_galerkin(M, k2, g::_ESGeometry)
 end
 
 # The solution operators W = (Π⊥ M Π⊥ + cΠ)⁻¹ Π⊥ of the host operators M at g.reps, by LAPACK on the host (one BLAS thread per
-# index; on 8 cores faster than a batched Gauss–Jordan kernel on an H100), on the backend of the geometry. Only the rows of the
-# stored x1 nodes are kept.
+# index; on 8 cores faster than a batched Gauss–Jordan kernel on an H100), on the backend of the geometry. Only the rows
+# of the stored x1 nodes are kept.
 function _es_inverses(M::Array{<:Complex,3}, g::_ESGeometry)
     rows = axes(_half(view(M, :, 1, 1), g.boundary), 1)
     W = similar(M, length(rows), size(M, 2), size(M, 3))
@@ -491,7 +477,7 @@ function es_quasineutral_phi!(
     iters = nothing,
     charge = map(sp -> _charge_density(sp, grid), species),
 )
-    g = _es_geometry(grid, sol.phi.data, solver, _es_boundary(species, grid, solver))
+    g = _es_geometry(grid, sol.phi.data, solver, _es_boundary(species, grid))
     rhs = .-(sum(charge) .+ _fixed_charge(solver, g))
     key = (size(rhs), g.boundary)
     W = _es_reuse!(solver, :quasineutrality, key, solver.precondition_every) do
@@ -513,7 +499,7 @@ end
 
 The fields at the start of a run, on the active backend. `ESChargeForm`: φ and E = −∇φ from quasineutrality of `species`
 ([`es_quasineutral_phi!`](@ref)); a solver used before is ready for the new state. Electromagnetic solvers (`EMSolverDKPol`,
-`EMSolverDKNoPol`, `EMSolverVacuum`): the given initial `E` and `B`; `species` is not used.
+`EMSolverDKNoPol`, `EMSolverVacuum`): the given initial `E` and `B`; the species must be periodic, as these solvers are.
 """
 function init_fields(species, grid::Grid, solver::ESChargeForm; B = background_field(grid))
     delete!(solver.cache, :ahead)
@@ -524,13 +510,19 @@ function init_fields(species, grid::Grid, solver::ESChargeForm; B = background_f
         solver,
     )
 end
-init_fields(
+function init_fields(
     species,
     grid::Grid,
-    ::Union{EMSolverDKPol,EMSolverDKNoPol,EMSolverVacuum};
+    solver::Union{EMSolverDKPol,EMSolverDKNoPol,EMSolverVacuum};
     E = zero_vectorfield3(grid),
     B = background_field(grid),
-) = FieldSolution(E, B)
+)
+    for sp in species, b in _model_boundary(sp, length(grid.xaxes))
+        b isa Periodic ||
+            throw(ArgumentError("$(nameof(typeof(solver))) is periodic, a species has $b"))
+    end
+    return FieldSolution(E, B)
+end
 
 # --- Step ----------------------------------------------------------------------------------------------------------------
 
@@ -564,16 +556,17 @@ function _es_trial_rho(species, pred, saved, φ, E, grid, simTime)
 end
 
 # Anderson acceleration of the corrections φ ↦ G(φ), over the last _ANDERSON_DEPTH + 1 of them: `Gs` and `Rs` collect G(φ) and
-# the residuals r = G(φ) − φ. The next iterate is G(φ_k) − Σ_j γ_j ΔG_j with γ minimising ‖r_k − Σ_j γ_j ΔR_j‖.
+# the residuals r = G(φ) − φ. The next iterate is G(φ_k) − Σ_j γ_j ΔG_j with γ minimising ‖r_k − Σ_j γ_j ΔR_j‖ in the
+# norm with the weights `w` (`weight` of the geometry; on a half box that is the norm of the doubled box).
 const _ANDERSON_DEPTH = 3
-function _anderson!(Gs, Rs, φ, Gφ)
+function _anderson!(Gs, Rs, φ, Gφ, w)
     push!(Gs, Gφ)
     push!(Rs, Gφ .- φ)
     length(Gs) > _ANDERSON_DEPTH + 1 && (popfirst!(Gs); popfirst!(Rs))
     dG, dR = diff(Gs), diff(Rs)
-    H = [sum(a .* b) for a in dR, b in dR]
+    H = [sum(w .* a .* b) for a in dR, b in dR]
     (isempty(H) || iszero(H)) && return Gφ
-    γ = (H + 1e-14 * maximum(abs, H) * I) \ [sum(a .* Rs[end]) for a in dR]
+    γ = (H + 1e-14 * maximum(abs, H) * I) \ [sum(w .* a .* Rs[end]) for a in dR]
     return Gφ .- sum(γ .* dG)
 end
 
@@ -609,7 +602,7 @@ function step_es_charge_form!(
     dt = simTime.dt
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
-    g = _es_geometry(grid, sol.phi.data, solver, _es_boundary(species, grid, solver))
+    g = _es_geometry(grid, sol.phi.data, solver, _es_boundary(species, grid))
     ahead = pop!(solver.cache, :ahead, nothing)
     foreach(sp -> _free_start!(sp, grid, simTime, ahead), species)
 
@@ -637,7 +630,7 @@ function step_es_charge_form!(
         rhs = A(φm, lin) .- ρ .+ (1 - θ) / θ .* Pφn
         Gφ, it = _es_krylov(φ -> A(φ, lin) .+ P(φ) ./ θ, rhs, W, g; solver.rtol)
         iters === nothing || push!(iters, it)
-        φm = _anderson!(Gs, Rs, φm, Gφ)
+        φm = _anderson!(Gs, Rs, φm, Gφ, g.weight)
     end
 
     E = es_field(φm, grid, g)

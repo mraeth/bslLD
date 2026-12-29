@@ -12,6 +12,8 @@ function Distribution(
     boundary = Periodic(),
     method = Fourier(),
 )
+    boundary = _x_boundaries(boundary, length(grid.xaxes))
+    _check_walls(grid, boundary, method)
     fct_sp(x) = initFuncx(x)
     fct_v(v) = initFuncv(v)
     dx = [fct_sp.(x) for x in grid.xaxes]

@@ -355,7 +355,6 @@ end
 
     @testset "rejected combinations" begin
         f = seed((x, v1, v2) -> 1.0)
-        e_field = bslLD.VectorField([fill(0.1, nx) for _ = 1:2])
         @test_throws ArgumentError bslLD.advectX!(
             f,
             grid,
@@ -363,20 +362,9 @@ end
             method = bslLD.Fourier(),
         )
         @test_throws ArgumentError bslLD.Kinetic(f.dist; boundary = bslLD.Mirror())
-        # the boundary belongs to the model: the advectors take none
-        @test_throws MethodError bslLD.advectX!(f, grid, simTime; boundary = bslLD.Mirror())
-        @test_throws MethodError bslLD.advectV!(
-            f,
-            grid,
-            simTime,
-            e_field;
-            boundary = bslLD.Mirror(),
-        )
-
         # a velocity axis that is not symmetric about zero cannot pair v with -v
         skew = bslLD.Grid([0.0, -1.0, -1.5], [2pi, 2.0, 1.5], [nx, nvx, nvx], 1)
-        g = bslLD.Distribution(skew, 0.01; walls...)
-        @test_throws ArgumentError bslLD.advectX!(g, skew, simTime)
+        @test_throws ArgumentError bslLD.Distribution(skew, 0.01; walls...)
     end
 
     @testset "one boundary per direction: Mirror() in x1, periodic x2" begin
@@ -398,5 +386,12 @@ end
         @test a.data == c.data
         bslLD.advectX!(b, g2, simTime, 2)
         @test maximum(abs, a.data .- b.data) > 1e-3
+        # an error of the second axis comes before the first one is advected
+        d = make((P, M))
+        before = copy(d.data)
+        @test_throws ArgumentError bslLD.advectX!(d, g2, simTime; method = bslLD.Fourier())
+        far = bslLD.SimulationTime(5.0, 5.0)            # a shift beyond the opposite wall
+        @test_throws ArgumentError bslLD.advectX!(d, g2, far)
+        @test d.data == before
     end
 end

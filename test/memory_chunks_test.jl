@@ -41,7 +41,7 @@ include("fixtures.jl")
         sweep!(sp, grid, 8, 1)
         bslLD.exb_rk4!(sp.dist, kinetic_φ(grid), grid, 0.1; dealias = bslLD.Collocation())
         buffers = bslLD._get_plan(sp.dist, grid).buffers
-        @test haskey(buffers, (:exb, bslLD.Periodic()))
+        @test haskey(buffers, :exb)
         held = copy(buffers)
         sweep!(sp, grid, 8, 1)
         @test keys(buffers) == keys(held) && all(buffers[k] === held[k] for k in keys(held))

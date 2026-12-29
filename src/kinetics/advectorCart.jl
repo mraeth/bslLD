@@ -330,8 +330,8 @@ that the reflection flips, and the boundary node itself is symmetrised so that
 
 With `B` along `grid.Bdir`, a mirror on an axis perpendicular to `B` reverses
 both gyration-plane velocities; a mirror along `B` reverses the field-aligned
-one. Requires a velocity axis symmetric about zero (`v[end+1-j] == -v[j]`),
-which is checked when the advection is set up.
+one. The reversed velocity axes must be symmetric about zero (`v[end+1-j] == -v[j]`),
+which is checked.
 
 The mirror planes sit at the first and last grid node, `x[1]` and `x[end]`.
 `Grid` excludes the upper endpoint `etaMax` of x-axes, so for walls at `0` and
@@ -634,18 +634,31 @@ end
 # velocity grid and dt). Same arithmetic, in the same order, as the other kernels, so
 # results are bit-identical. `PointMirror()` is the same sweep with the partner line at −x2 (`_partner_ixs`).
 
-# Upper bound of the cell shift of an x-sweep, from the extent of the velocity grid.
-_mirror_shift_bound(ctx::XShiftContext) =
-    abs(ctx.dt) * ctx.vth * sqrt(sum(ax -> maximum(abs, ax)^2, ctx.grid.vaxes)) / ctx.delta
+# Upper bound of the cell shift of an x-sweep at any gyro-phase, from the extent of the velocity axes that the walls
+# reverse: the shift depends on no others.
+function _mirror_shift_bound(ctx::XShiftContext)
+    v2 = sum(((ax, flip),) -> flip * maximum(abs, ax)^2, zip(ctx.grid.vaxes, ctx.vflip))
+    return abs(ctx.dt) * ctx.vth * sqrt(v2) / ctx.delta
+end
 _mirror_halo(ctx, ::Val{W}) where {W} =
     W ÷ 2 + max(1, ceil(Int, _mirror_shift_bound(ctx) + 1e-9))
 
+# A shift that reaches beyond the opposite wall has no image in the box.
+function _check_wall_shift(ctx, order::Val{W}) where {W}
+    H, n = _mirror_halo(ctx, order), _line_length(ctx)
+    H < n || throw(
+        ArgumentError(
+            "Lagrange($W) with walls: the shift reaches $H nodes beyond the wall, the box has $n; reduce dt",
+        ),
+    )
+end
+
 @inline _partner_ixs(::Mirror, ixs, sizes_x) = ixs
 @inline _partner_ixs(::PointMirror, ixs, sizes_x) =
-    Base.setindex(ixs, mod(1 - ixs[2], sizes_x[2]) + 1, 2)
+    Base.setindex(ixs, _image_node(ixs[2], sizes_x[2]), 2)
 
-# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P` (at −x2 for a point mirror),
-# handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
+# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P` (at −x2 for
+# a point mirror), handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
 # thread touches either line. The thread first symmetrises the wall nodes of both lines,
 # f(x_b, v) <- (f(x_b, v) + f(x_b, R v)) / 2, in place, then copies the reflected nodes of
 # each line into the other's halo: left node 1-h is node min(1+h, N), right node N+h is
@@ -688,13 +701,6 @@ function _mirror_halo!(plan, src, ctx, order::Val{W}, bc) where {W}
     n = _line_length(ctx)
     nl = length(src) ÷ n
     H = _mirror_halo(ctx, order)
-    bc isa PointMirror &&
-        H > n - 1 &&
-        throw(
-            ArgumentError(
-                "Lagrange($W) with PointMirror(): the shift reaches $H nodes beyond the wall, the box has $n; reduce dt",
-            ),
-        )
     hb = _buffer!(plan, (:halo, H, nl)) do
         KernelAbstractions.allocate(plan.backend, eltype(src), nl, 2H)
     end
@@ -1025,8 +1031,9 @@ function _sweep_plans!(
     end
 end
 
-# `contexts` and `axes` (array dimension of each context) run in sequence.
-function _advect!(f, plan, m::Fourier, ::Periodic, contexts, axes)
+# `contexts`, with the boundary and the array dimension of each in `bcs` and `axes`, run in sequence. Fourier sweeps are
+# periodic (`_check_walls`; the fused push does point-mirror walls).
+function _advect!(f, plan, m::Fourier, _bcs, contexts, axes)
     sz = size(f.data)
     for (ctx, axis) in zip(contexts, axes)
         c, cm = _sweep_chunking(sz, length(ctx.sizes_x), axis, m.chunks)
@@ -1051,16 +1058,13 @@ function _advect!(f, plan, m::Fourier, ::Periodic, contexts, axes)
     return nothing
 end
 
-_advect!(f, plan, ::Fourier, bc, contexts, axes) =
-    throw(ArgumentError("$(typeof(bc)) boundaries need a Lagrange method"))
-
 # Tiled sweeps run in place; the others ping-pong between `f.data` and the plan's work
 # buffer, so at most one copy back is made at the end. `tiled = false` forces the general
 # kernel (used by the tests to check that both give bit-identical results).
-function _advect!(f, plan, method::Lagrange, bc, contexts, _axes; tiled::Bool = true)
+function _advect!(f, plan, method::Lagrange, bcs, contexts, _axes; tiled::Bool = true)
     order = stencil_order(method)
     src = f.data
-    for ctx in contexts
+    for (bc, ctx) in zip(bcs, contexts)
         if tiled && _tiled(ctx, order, bc, eltype(src))
             _lagrange_sweep!(src, src, ctx, order, bc, plan, true)
         else
@@ -1070,29 +1074,6 @@ function _advect!(f, plan, method::Lagrange, bc, contexts, _axes; tiled::Bool = 
         end
     end
     src === f.data || copyto!(f.data, src)
-    return nothing
-end
-
-# A mirror pairs v with -v by index, which is only the physical reflection when
-# the velocity axis is symmetric about zero.
-function _check_symmetric_axis(grid::CartGrid, d)
-    ax = grid.vaxes[d]
-    isapprox(first(ax) + last(ax), 0, atol = 1e-12 * max(abs(first(ax)), 1)) || throw(
-        ArgumentError(
-            "mirror boundaries need velocity axis $d symmetric about zero, " *
-            "got [$(first(ax)), $(last(ax))]",
-        ),
-    )
-    return nothing
-end
-function _check_mirror_axes(grid::CartGrid, dir::Int, ::Val{W}) where {W}
-    n = length(grid.xaxes[dir])
-    W ÷ 2 < n || throw(
-        ArgumentError(
-            "Lagrange half-stencil $(W ÷ 2) does not fit in axis $dir of length $n",
-        ),
-    )
-    foreach(d -> _check_symmetric_axis(grid, d), eachindex(grid.vaxes))
     return nothing
 end
 
@@ -1113,24 +1094,15 @@ function _advect_x!(
         _fused_advect_x!(sp, grid, (simTime,); vdirs, dirs)
         return nothing
     end
-    for (dir, b) in zip(dirs, bcs)
-        b isa _Wall &&
-            method isa Lagrange &&
-            _check_mirror_axes(grid, dir, stencil_order(method))
-        b isa PointMirror && _check_x1_grid(grid, b)
-    end
+    _check_walls(grid, sp.boundary, method, dirs, vdirs)
     plan = _get_plan(sp.dist, grid)
     contexts = map(dir -> _x_context(sp, grid, simTime, dir, plan, vdirs), dirs)
-    if allequal(bcs)
-        _advect!(sp.dist, plan, method, first(bcs), contexts, dirs)
-    else
-        foreach(
-            (b, ctx, dir) -> _advect!(sp.dist, plan, method, b, (ctx,), (dir,)),
-            bcs,
-            contexts,
-            dirs,
-        )
-    end
+    foreach(
+        (b, ctx) -> b isa _Wall && _check_wall_shift(ctx, stencil_order(method)),
+        bcs,
+        contexts,
+    )
+    _advect!(sp.dist, plan, method, bcs, contexts, dirs)
     return nothing
 end
 
@@ -1148,7 +1120,8 @@ function _advect_v!(
     _check_vdirs(grid, vdirs)
     plan = _get_plan(sp.dist, grid)
     contexts = (_v_context(sp, grid, simTime, e, dir, plan, vdirs) for dir in dirs)
-    _advect!(sp.dist, plan, method, Periodic(), contexts, length(grid.xaxes) .+ dirs)
+    bcs = Iterators.repeated(Periodic())
+    _advect!(sp.dist, plan, method, bcs, contexts, length(grid.xaxes) .+ dirs)
     return nothing
 end
 
@@ -1160,8 +1133,8 @@ end
 
 Streaming in x and kick by `E` in v, over `simTime.fraction_dt * simTime.dt` at the gyro-phase `simTime.phase`; the parts of a
 splitting step come from [`substep`](@ref) (`simTime` itself is the whole step at the phase of its start, first order with
-gyration). The boundaries of the x axes are those of the model (`boundary` of [`Kinetic`](@ref)); v is periodic. Without `dir`
-all axes are advected; for `Fourier` and two or more x axes this is one FFT over all of them
+gyration). The boundaries of the x axes are those of the model (`boundary` of [`Kinetic`](@ref)); v is periodic.
+Without `dir` all axes are advected; for `Fourier` and two or more x axes this is one FFT over all of them
 (advectorFused.jl), equal to the sweeps along each axis to round-off (`chunks` has no effect there). A `FullDK` species takes
 neither `dir` nor keywords.
 """

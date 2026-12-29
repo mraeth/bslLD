@@ -15,8 +15,8 @@
 # truncated at |α| = order: relative error ≈ (kτ)⁴/8 at order 3 and 4, (kτ)⁶/48 at order 5 for f^* near a Maxwellian
 # (odd moments small); all x axes spectrally: one batched FFT of the M**_α and one inverse.
 #
-# Point-mirror walls along x1 (`PointMirror()`): the moments, the kick and the density are on the half box; the streaming series
-# extends M**_α to the doubled box with its parity (−1)^{p+q} (u⊥ → −u⊥ under the image) and restricts the density.
+# Point-mirror walls along x1: the streaming series extends M**_α to the doubled box with its parity (−1)^{p+q}
+# (u⊥ → −u⊥ under the image) and restricts the density (boundaries.jl).
 #
 # The moments are one matrix product of f^* with the weights u^α (on an H100 1 % of the cost of one X(dt/2)), packed as
 # (points, monomials); everything else is on spatial arrays.

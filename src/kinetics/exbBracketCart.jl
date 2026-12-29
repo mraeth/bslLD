@@ -12,21 +12,19 @@
 # the leading axes (x1, x2) together, which every FFT backend can batch (rocFFT cannot batch a 1D
 # transform along x2 over axes on both sides of it).
 #
-# With point-mirror walls along x1 (`boundary = PointMirror()`, boundaries.jl) f and φ are extended to the doubled box, both even
-# and with the velocity axes kept (a drift-kinetic f(x, v∥)), and the bracket is restricted to the stored nodes. The
-# extension is done in the FFT buffers, so f and the RK4 stages stay on the half box.
+# Point-mirror walls along x1 (boundaries.jl) are supported by the padded bracket of a drift-kinetic f(x, v∥): f and φ,
+# both even, are extended to the doubled box in the FFT buffers, so f and the RK4 stages stay on the half box.
 #
 # Time integration is left to the caller; `exb_euler!` provides a single fused explicit
 # stage from which multi-stage schemes can be built.
 
-struct ExBBracketPlan{CF,CX,DG,PF,PX,K,B}
+struct ExBBracketPlan{CF,CX,DG,PF,PX,K}
     fhat::CF     # complex buffer, phase-space sized; holds ∂f/∂x1 + i ∂f/∂x2 after `_exb_setup!`
     ghat::CX     # complex buffer, x-shaped; holds ∂g/∂x1 + i ∂g/∂x2 after `_exb_setup!`
     dg::DG       # ghat reshaped to full phase-space rank for broadcasting
     plans_f::PF  # in-place (forward, inverse) FFT over x1, x2 of fhat
     plans_g::PX  # same for ghat
     K::K         # i k1 − k2 (`_gradient_multiplier`), Nyquist zeroed
-    boundary::B  # of x1
 end
 
 # Both derivatives of a real field a come from one complex transform: ∂a/∂x1 + i ∂a/∂x2 = ifft((i k1 − k2) â).
@@ -35,12 +33,10 @@ _gradient_multiplier(k1, k2) = im .* reshape(k1, :, 1) .- reshape(k2, 1, :)
 function ExBBracketPlan(
     f::DistributionGrid{Float64,NX,NV,NXNV,Cart},
     grid::CartGrid,
-    boundary = Periodic(),
 ) where {NX,NV,NXNV}
     _check_exb_grid(NX, grid)
-    _check_x1_grid(grid, boundary)
-    fhat = similar(f.data, ComplexF64, _x1_dims(f.data, boundary))
-    xshape = size(fhat)[1:NX]
+    xshape = ntuple(i -> length(grid.xaxes[i]), Val(NX))
+    fhat = similar(f.data, ComplexF64)
     ghat = similar(f.data, ComplexF64, xshape)
     plans(a) = (plan_fft!(a, 1:2), plan_ifft!(a, 1:2))
     return ExBBracketPlan(
@@ -49,14 +45,13 @@ function ExBBracketPlan(
         reshape(ghat, ntuple(i -> i <= NX ? xshape[i] : 1, Val(NXNV))),
         plans(fhat),
         plans(ghat),
-        _gradient_multiplier((spectral_wavenumbers(fhat, grid, d) for d = 1:2)...),
-        boundary,
+        _gradient_multiplier((spectral_wavenumbers(f.data, grid, d) for d = 1:2)...),
     )
 end
 
 # buf = ∂a/∂x1 + i ∂a/∂x2 for a real field a, with the FFT plans of `buf` over x1, x2.
-function _exb_gradient!(buf, a, (P, iP), K, boundary)
-    _extend!(buf, a, boundary)
+function _exb_gradient!(buf, a, (P, iP), K)
+    buf .= a
     P * buf
     buf .*= K
     iP * buf
@@ -64,8 +59,8 @@ function _exb_gradient!(buf, a, (P, iP), K, boundary)
 end
 
 # The plan is kept in the advection plan of f, and freed with it by `release_advection_buffers!`.
-_get_exb_plan(f::DistributionGrid, grid::CartGrid, boundary = Periodic()) =
-    _buffer!(() -> ExBBracketPlan(f, grid, boundary), _get_plan(f, grid), (:exb, boundary))
+_get_exb_plan(f::DistributionGrid, grid::CartGrid) =
+    _buffer!(() -> ExBBracketPlan(f, grid), _get_plan(f, grid), :exb)
 
 function _similar_distribution(
     f::DistributionGrid{DT,NX,NV,NXNV,ID},
@@ -84,23 +79,19 @@ function _exb_setup!(
     plan::ExBBracketPlan,
 ) where {NX,NV,NXNV}
     _check_exb_grid(NX, grid)
-    xshape = Tuple(length.(grid.xaxes))
-    size(phi.data) == xshape || throw(
+    size(phi.data) == size(plan.ghat) || throw(
         ArgumentError(
-            "potential of size $(size(phi.data)) does not match the spatial grid $xshape",
+            "potential of size $(size(phi.data)) does not match the spatial grid $(size(plan.ghat))",
         ),
     )
-    _exb_gradient!(plan.ghat, phi.data, plan.plans_g, plan.K, plan.boundary)
+    _exb_gradient!(plan.ghat, phi.data, plan.plans_g, plan.K)
     plan.ghat .*= inv(grid.b0)
-    _exb_gradient!(plan.fhat, f.data, plan.plans_f, plan.K, plan.boundary)
+    _exb_gradient!(plan.fhat, f.data, plan.plans_f, plan.K)
     return nothing
 end
 
 # ∂1f ∂2g − ∂1g ∂2f from the gradients F = ∂1f + i ∂2f and G = ∂1g + i ∂2g.
 @inline _bracket(F, G) = real(F) * imag(G) - real(G) * imag(F)
-
-# The gradients of f and φ on the stored nodes, after `_exb_setup!`.
-_exb_gradients(plan) = (_half(plan.fhat, plan.boundary), _half(plan.dg, plan.boundary))
 
 # ∂f/∂t = {f, φ/B_0}, written into `df`.
 function exb_bracket!(
@@ -111,7 +102,7 @@ function exb_bracket!(
     plan::ExBBracketPlan,
 ) where {NX,NV,NXNV}
     _exb_setup!(f, phi, grid, plan)
-    df.data .= _bracket.(_exb_gradients(plan)...)
+    df.data .= _bracket.(plan.fhat, plan.dg)
     return df
 end
 
@@ -142,7 +133,7 @@ function exb_euler!(
     plan::ExBBracketPlan,
 ) where {NX,NV,NXNV}
     _exb_setup!(f_in, phi, grid, plan)
-    f_out.data .= f_in.data .+ dt .* _bracket.(_exb_gradients(plan)...)
+    f_out.data .= f_in.data .+ dt .* _bracket.(plan.fhat, plan.dg)
     return f_out
 end
 
@@ -291,8 +282,8 @@ function _check_exb_grid(NX, grid)
     return nothing
 end
 
-_exb_rhs(::Collocation, f, phi, grid, boundary) =
-    (plan = _get_exb_plan(f, grid, boundary); (k, f) -> exb_bracket!(k, f, phi, grid, plan))
+_exb_rhs(::Collocation, f, phi, grid, ::Periodic) =
+    (plan = _get_exb_plan(f, grid); (k, f) -> exb_bracket!(k, f, phi, grid, plan))
 
 function _exb_rhs(
     d::Padded,
@@ -302,7 +293,6 @@ function _exb_rhs(
     boundary,
 ) where {NX}
     _check_exb_grid(NX, grid)
-    _check_x1_grid(grid, boundary)
     P = _get_pad_plan(f, grid, cld(size(f.data)[end], d.chunks), boundary)
     G = _padded_gradient(phi.data ./ grid.b0, P)
     return (k, f) -> _exb_bracket_padded!(k.data, f.data, G, P)
@@ -314,24 +304,32 @@ _rk4_buffers(f, grid) = _buffer!(_get_plan(f, grid), :rk4) do
 end
 
 """
-    exb_rk4!(f, phi, grid, dt; dealias = Padded(), boundary = Periodic())
-    exb_rk4!(sp, phi, grid, dt; dealias = Padded())
+    exb_rk4!(f, phi, grid, dt; dealias = Padded())
 
-Classical RK4 over `dt` for ∂f/∂t = {f, φ/B_0} with φ frozen; overwrites `f`. `dealias` selects the bracket:
-[`Padded`](@ref) (default) or [`Collocation`](@ref). `boundary` of x1: `Periodic()` or, for a drift-kinetic f,
-[`PointMirror()`](@ref PointMirror); a species brings its own.
+Classical RK4 over `dt` for ∂f/∂t = {f, φ/B_0} with φ frozen; overwrites `f`, a species or a distribution (which is
+taken as periodic). `dealias` selects the bracket: [`Padded`](@ref) (default) or [`Collocation`](@ref) (periodic x
+only).
 """
-function exb_rk4!(
-    f::DistributionGrid{Float64,NX,NV,NXNV,Cart},
+exb_rk4!(
+    f::DistributionGrid,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real;
     dealias::Union{Collocation,Padded} = Padded(),
-    boundary::Union{Periodic,PointMirror} = Periodic(),
+) = _exb_rk4!(f, phi, grid, dt, dealias, Periodic())
+
+# With the boundary of x1.
+function _exb_rk4!(
+    f::DistributionGrid{Float64,NX,NV,NXNV,Cart},
+    phi,
+    grid,
+    dt,
+    dealias,
+    boundary,
 ) where {NX,NV,NXNV}
     f0, k, acc = _rk4_buffers(f, grid)
     rhs! = _exb_rhs(dealias, f, phi, grid, boundary)
-    f0 .= _fold_walls!(f.data, boundary)
+    f0 .= f.data
     rhs!(k, f)
     acc .= f0 .+ dt / 6 .* k.data
     for (c, w) in ((0.5, 1 / 3), (0.5, 1 / 3), (1.0, 1 / 6))
@@ -343,37 +341,36 @@ function exb_rk4!(
     return f
 end
 
-# Species forwarding overloads, with the x1 boundary of the species. The bracket keeps the velocity axes under the image, so
-# walls need a drift-kinetic species (FullDK).
-function _exb_boundary(sp::DistSpecies)
+# Species forwarding overloads. Walls need the padded bracket and a drift-kinetic species (`_exb_boundary` of FullDK,
+# dk_full.jl): the collocation bracket is periodic, and that of a full-orbit f would need the v⊥ reversal of the image.
+function _exb_periodic(sp::DistSpecies)
     all(b -> b isa Periodic, sp.boundary) ||
-        throw(ArgumentError("the E×B bracket of a kinetic species needs periodic x axes"))
-    return Periodic()
+        throw(ArgumentError("the E×B bracket supports walls only for FullDK with Padded()"))
+    return sp.dist
 end
-ExBBracketPlan(sp::DistSpecies, grid::CartGrid) =
-    ExBBracketPlan(sp.dist, grid, _exb_boundary(sp))
-_get_exb_plan(sp::DistSpecies, grid::CartGrid) =
-    _get_exb_plan(sp.dist, grid, _exb_boundary(sp))
+_exb_boundary(sp::DistSpecies, dealias) = (_exb_periodic(sp); Periodic())
+ExBBracketPlan(sp::DistSpecies, grid::CartGrid) = ExBBracketPlan(_exb_periodic(sp), grid)
+_get_exb_plan(sp::DistSpecies, grid::CartGrid) = _get_exb_plan(_exb_periodic(sp), grid)
 exb_bracket(sp::DistSpecies, phi::ScalarField, grid::CartGrid) =
-    exb_bracket!(_similar_distribution(sp.dist), sp, phi, grid)
+    exb_bracket(_exb_periodic(sp), phi, grid)
 exb_bracket!(
     df::DistributionGrid,
     sp::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     plan::ExBBracketPlan,
-) = exb_bracket!(df, sp.dist, phi, grid, plan)
+) = exb_bracket!(df, _exb_periodic(sp), phi, grid, plan)
 exb_bracket!(df::DistributionGrid, sp::DistSpecies, phi::ScalarField, grid::CartGrid) =
-    exb_bracket!(df, sp.dist, phi, grid, _get_exb_plan(sp, grid))
+    exb_bracket!(df, _exb_periodic(sp), phi, grid)
 exb_bracket!(
     df::DistSpecies,
     f_in::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     plan::ExBBracketPlan,
-) = exb_bracket!(df.dist, f_in.dist, phi, grid, plan)
+) = exb_bracket!(df.dist, _exb_periodic(f_in), phi, grid, plan)
 exb_bracket!(df::DistSpecies, f_in::DistSpecies, phi::ScalarField, grid::CartGrid) =
-    exb_bracket!(df.dist, f_in, phi, grid)
+    exb_bracket!(df.dist, _exb_periodic(f_in), phi, grid)
 exb_euler!(
     f_out::DistributionGrid,
     sp::DistSpecies,
@@ -381,14 +378,14 @@ exb_euler!(
     grid::CartGrid,
     dt::Real,
     plan::ExBBracketPlan,
-) = exb_euler!(f_out, sp.dist, phi, grid, dt, plan)
+) = exb_euler!(f_out, _exb_periodic(sp), phi, grid, dt, plan)
 exb_euler!(
     f_out::DistributionGrid,
     sp::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real,
-) = exb_euler!(f_out, sp.dist, phi, grid, dt, _get_exb_plan(sp, grid))
+) = exb_euler!(f_out, _exb_periodic(sp), phi, grid, dt)
 exb_euler!(
     f_out::DistSpecies,
     f_in::DistSpecies,
@@ -396,13 +393,21 @@ exb_euler!(
     grid::CartGrid,
     dt::Real,
     plan::ExBBracketPlan,
-) = exb_euler!(f_out.dist, f_in.dist, phi, grid, dt, plan)
+) = exb_euler!(f_out.dist, _exb_periodic(f_in), phi, grid, dt, plan)
 exb_euler!(
     f_out::DistSpecies,
     f_in::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real,
-) = exb_euler!(f_out.dist, f_in, phi, grid, dt)
-exb_rk4!(sp::DistSpecies, phi::ScalarField, grid::CartGrid, dt::Real; kw...) =
-    (exb_rk4!(sp.dist, phi, grid, dt; boundary = _exb_boundary(sp), kw...); sp)
+) = exb_euler!(f_out.dist, _exb_periodic(f_in), phi, grid, dt)
+function exb_rk4!(
+    sp::DistSpecies,
+    phi::ScalarField,
+    grid::CartGrid,
+    dt::Real;
+    dealias::Union{Collocation,Padded} = Padded(),
+)
+    _exb_rk4!(sp.dist, phi, grid, dt, dealias, _exb_boundary(sp, dealias))
+    return sp
+end

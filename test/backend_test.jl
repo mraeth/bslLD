@@ -38,8 +38,8 @@ _reldiff(a, b) = norm(a .- b) / max(norm(b), floatmin())
 _host(a) = Array(a)
 
 # Two ES charge-form steps in 3x3v (kinetic ions by the moment predictor, FullDK electrons with T_e(x1) and both filters, GMRES
-# stage solves with a reused preconditioner, merged free streaming): the potential, the ion f and the electron F. With periodic
-# x, or with point-mirror walls on the first and last x1 node.
+# stage solves with a reused preconditioner, merged free streaming): the potential, the ion f and the electron F. With
+# periodic x, or with point-mirror walls along x1.
 function _backend_es_steps(walls)
     L, N, Nv, vm = (40.0, 40.0, 300.0), (walls ? 9 : 8, 6, 4), 10, 6.0
     boundary =
@@ -150,16 +150,11 @@ function _backend_cases()
     out["walls fused density"] = _host(bslLD._fused_advect_x!(s, grid, (t1, t2)))
     out["walls fused f"] = _host(s.data)
     n = 1 .+ circshift(φ.data, (1, 0, 0)) .^ 2           # not a function of φ, whose bracket would vanish
-    for dealias in (bslLD.Collocation(), bslLD.Padded(chunks = 4))
-        s = bslLD.Species(
-            bslLD.FullDK(grid, n; T_e = 1.0, Nv = 6, boundary = W);
-            q = -1.0,
-            m = 1.0,
-        )
-        F0 = _host(s.data)
-        bslLD.exb_rk4!(s, φ, s.grid, 0.5; dealias)
-        out["walls exb_rk4 $dealias ΔF"] = _host(s.data) .- F0
-    end
+    model = bslLD.FullDK(grid, n; T_e = 1.0, Nv = 6, boundary = W)
+    s = bslLD.Species(model; q = -1.0, m = 1.0)
+    F0 = _host(s.data)
+    bslLD.exb_rk4!(s, φ, s.grid, 0.5; dealias = bslLD.Padded(chunks = 4))
+    out["walls exb_rk4 ΔF"] = _host(s.data) .- F0
     # Moments.
     sp = kinetic_species(grid)
     out["density"] = Array(bslLD.compute_density(sp.dist, grid).data)

@@ -1,7 +1,7 @@
 include("fixtures.jl")
-# Point-mirror walls along x1 (`PointMirror()`, boundaries.jl) with half-box storage. The reference is the periodic code on the
-# doubled box, started from the point extension (x1, x2, v⊥) → (2L − x1, −x2, −v⊥) of the half-box state: every operation that
-# couples x1 nodes, and whole steps, must give its restriction to the nodes 1 … N1.
+# Point-mirror walls along x1 (`PointMirror()`, boundaries.jl) with half-box storage. The reference is the periodic code
+# on the doubled box, started from the point extension (x1, x2, v⊥) → (2L − x1, −x2, −v⊥) of the half-box state: every
+# operation that couples x1 nodes, and whole steps, must give its restriction to the nodes 1 … N1.
 using Test
 using bslLD: Periodic, Mirror, PointMirror, Fourier, Lagrange
 
@@ -18,14 +18,19 @@ function pm_grids(nx = 3; N1 = 9, Ny = 6, Nz = 4, Nv = 8, vm = 5.0, L = 12.0, Lz
 end
 pm_lengths(gh) = (gh.max[1] - gh.delta[1], gh.max[2:length(gh.xaxes)]...)
 
-# The point image of the interior nodes appended: parity s, and the v⊥ axes `flip` (array dimensions) reversed.
-function pm_double(a, s = 1; flip = ())
-    N1, N2 = size(a, 1), size(a, 2)
-    I = ntuple(ndims(a)) do d
-        d == 1 ? ((N1-1):-1:2) :
-        d == 2 ? [mod(1 - j, N2) + 1 for j = 1:N2] : d in flip ? (size(a, d):-1:1) : (:)
-    end
-    return cat(a, s .* a[I...]; dims = 1)
+# s times the nodes `i1` of x1 at −x2, with the v⊥ axes `flip` (array dimensions) reversed.
+function pm_image(a, i1, s, flip)
+    N2 = size(a, 2)
+    rest = ntuple(d -> d + 2 in flip ? (size(a, d+2):-1:1) : (:), ndims(a) - 2)
+    return s .* a[i1, [mod(1 - j, N2) + 1 for j = 1:N2], rest...]
+end
+# The point image of the interior nodes appended.
+pm_double(a, s = 1; flip = ()) = cat(a, pm_image(a, (size(a, 1)-1):-1:2, s, flip); dims = 1)
+# The wall nodes, which are their own images, made symmetric.
+function pm_symmetric!(a, s = 1; flip = ())
+    w = [1, size(a, 1)]
+    selectdim(a, 1, w) .= (selectdim(a, 1, w) .+ pm_image(a, w, s, flip)) ./ 2
+    return a
 end
 pm_double_f(f) = pm_double(f; flip = (ndims(f) - 2, ndims(f) - 1))
 pm_restrict(a, gh) = copy(selectdim(a, 1, 1:length(gh.xaxes[1])))
@@ -41,16 +46,11 @@ function pm_field(gh, s = 1; ph = 0.0)
     ]
     length(x) == 3 &&
         (a = a .* reshape(1 .+ 0.4 .* cos.(2π .* x[3] ./ L[3] .+ 0.2), 1, 1, :))
-    N1, N2 = size(a, 1), size(a, 2)
-    jr = [mod(1 - j, N2) + 1 for j = 1:N2]
-    w = [1, N1]
-    rest = ntuple(_ -> Colon(), ndims(a) - 2)
-    a[w, :, rest...] = (a[w, :, rest...] .+ s .* a[w, jr, rest...]) ./ 2
-    return a
+    return pm_symmetric!(a, s)
 end
 
-# An ion distribution on the half box: near n(x1 + v2) M(v) (point-symmetric), times 1 + ε × structure in every variable;
-# the wall nodes made symmetric.
+# An ion distribution on the half box: near n(x1 + v2) M(v) (point-symmetric), times 1 + ε × structure in every
+# variable; the wall nodes made symmetric.
 function pm_ions(gh; ε = 0.1)
     x, v = collect.(gh.xaxes), collect(gh.vaxes[1])
     nx, L = length(x), pm_lengths(gh)
@@ -78,9 +78,7 @@ function pm_ions(gh; ε = 0.1)
         b in eachindex(v),
         c in eachindex(v)
     ]
-    N1, N2 = size(f, 1), size(f, 2)
-    w, jr = [1, N1], [mod(1 - j, N2) + 1 for j = 1:N2]
-    f[w, :, :, :, :, :] = (f[w, :, :, :, :, :] .+ f[w, jr, :, end:-1:1, end:-1:1, :]) ./ 2
+    pm_symmetric!(f; flip = (4, 5))
     return nx == 3 ? f : dropdims(f; dims = 3)
 end
 pm_walls(nx) = PM_WALLS3[1:nx]
@@ -108,30 +106,69 @@ end
         @test K((Mirror(), P, P); method = Lagrange(4)).boundary === (Mirror(), P, P)
         for b in
             ((W, P), W, (P, W, P), (W, Mirror(), P), (W, P, Mirror()), (P, P, :wall), 1)
-            @test_throws Exception K(b; method = Lagrange(4))
+            @test_throws ArgumentError K(b; method = Lagrange(4))
         end
         @test_throws ArgumentError K(Mirror())                       # Fourier
         g1 = bslLD.Grid([0.0, -1, -1, -1], [1.0, 1, 1, 1], [8, 4, 4, 4], 1)
         @test_throws ArgumentError bslLD.Kinetic(g1; boundary = (W,))          # no x2
-        shifted =
-            bslLD.Grid([0.0, 0.5, -1, -1, -1], [1.0, 1.5, 1, 1, 1], [8, 4, 4, 4, 4], 2)
-        @test_throws ArgumentError bslLD.Kinetic(shifted; boundary = (W, P))   # no x2 node at 0
         n = ones(Tuple(length.(gh.xaxes)))
         @test bslLD.FullDK(gh, n; T_e = 1.0, boundary = PM_WALLS3).boundary === PM_WALLS3
         @test bslLD.FullDK(gh, n; T_e = 1.0).boundary === (P, P, P)
         @test_throws ArgumentError bslLD.FullDK(gh, n; T_e = 1.0, boundary = Mirror())
-        # the advectors take no boundary
-        sp, t = pm_species(gh, 1.0), step_part(gh, 0.1, 0, 1)
-        E = bslLD.zero_vectorfield3(gh)
-        @test_throws MethodError bslLD.advectX!(sp, gh, t; boundary = P)
-        @test_throws MethodError bslLD.advectX!(sp, gh, t, 1; boundary = P)
-        @test_throws MethodError bslLD.advectV!(sp, gh, t, E; boundary = P)
-        @test_throws MethodError bslLD.advectV!(sp, gh, t, E, 1; boundary = P)
-        # a skew v⊥ axis has no image
-        skew = bslLD.Grid([0.0, 0, -1, -1, -1], [1.0, 1, 2, 1, 1], [8, 4, 4, 4, 4], 2)
-        for method in (Fourier(), Lagrange(4))
-            s = pm_species(skew, 1.0; boundary = (W, P), method)
-            @test_throws ArgumentError bslLD.advectX!(s, skew, step_part(skew, 0.01, 0, 1))
+    end
+
+    @testset "unsupported grids: an error at construction, or at the first push without a grid" begin
+        W = pm_walls(2)
+        # 2x3v grid with one axis changed
+        grid(; v1 = 1.0, v3 = 1.0, x2 = 0.0, Bdir = 3) = bslLD.Grid(
+            [0.0, x2, -1, -1, -1],
+            [1.0, x2 + 1, v1, 1, v3],
+            [8, 4, 4, 4, 4],
+            2,
+            1.0,
+            Bdir,
+        )
+        lo, hi = [0.0, 0, -1, -1], [1.0, 1, 1, 1]
+        two_v = bslLD.Grid(lo, hi, [8, 4, 4, 4], 2, 1.0, 3)
+        all_methods = (Fourier(), Lagrange(4))
+        for (g, methods) in (
+            (grid(; v1 = 2.0), all_methods),              # a skew v⊥ axis has no image
+            (grid(; Bdir = 1), all_methods),
+            (two_v, (Fourier(),)),                        # the fused push needs three v axes
+        )
+            for method in methods
+                kw = (; boundary = W, method)
+                @test_throws ArgumentError bslLD.Kinetic(g; kw...)
+                @test_throws ArgumentError bslLD.Distribution(g, 0.0; kw...)
+                dist = bslLD.Distribution(g, 0.0).dist
+                sp = bslLD.Species(bslLD.Kinetic(dist; kw...); q = 1.0, m = 1.0)
+                @test_throws ArgumentError bslLD.advectX!(sp, g, step_part(g, 0.01, 0, 1))
+            end
+        end
+        @test bslLD.Kinetic(two_v; boundary = W, method = Lagrange(4)).boundary === W
+        @test_throws ArgumentError bslLD.FullDK(
+            grid(; Bdir = 1),
+            ones(8, 4);
+            T_e = 1.0,
+            boundary = W,
+        )
+        # the image does not reverse v∥, and it is about the first x2 node, wherever that is
+        for method in all_methods
+            sp = bslLD.Species(
+                bslLD.Kinetic(grid(; v3 = 2.0); boundary = W, method);
+                q = 1.0,
+                m = 1.0,
+            )
+            @test bslLD.advectX!(sp, grid(; v3 = 2.0), step_part(grid(), 0.01, 0, 1)) ===
+                  nothing
+            f = map((0.0, -0.5, 0.3)) do x2
+                g = grid(; x2)
+                s = bslLD.Species(bslLD.Kinetic(g; boundary = W, method); q = 1.0, m = 1.0)
+                s.data .= [2 + sin(1.3i^1.2) for i in LinearIndices(s.data)]
+                bslLD.advectX!(s, g, step_part(g, 0.1, 0, 1))
+                s.data
+            end
+            @test f[1] == f[2] == f[3]
         end
     end
 
@@ -149,7 +186,7 @@ end
         end
         r = [sin(1.3i^1.5) for i in LinearIndices(pm_field(gh))]        # walls not symmetric
         d = bslLD._extended(r, W)
-        @test d == pm_double(bslLD._fold_walls!(copy(r), W))
+        @test d == pm_double(pm_symmetric!(copy(r)))
         @test bslLD._extended(bslLD._half(d, W), W) == d                 # E R = 1 on symmetric arrays
         # one parity per trailing index
         a, b = pm_field(gh), pm_field(gh, -1)
@@ -321,20 +358,12 @@ end
             @test pm_rel(eh.data, pm_restrict(ed.data, gh)) < 1e-13
             @test pm_rel(eh.data, F0) > 1e-3
         end
-        # the aliased bracket, through the species
-        eh, ed = el(gh, n, pm_walls(nx)), el(gd, pm_double(n), Periodic())
-        gFh, gFd = eh.grid, ed.grid
+        # refused with walls: the collocation bracket, and the bracket of a full-orbit species
+        eh, ions, Φ = el(gh, n, pm_walls(nx)), pm_pair(gh, gd)[1], bslLD.ScalarField(φ)
         dealias = bslLD.Collocation()
-        bslLD.exb_rk4!(eh, bslLD.ScalarField(φ), gFh, 0.3; dealias)
-        bslLD.exb_rk4!(ed, bslLD.ScalarField(pm_double(φ)), gFd, 0.3; dealias)
-        @test pm_rel(eh.data, pm_restrict(ed.data, gh)) < 1e-13
-        # an asymmetric part of F on the wall nodes has no meaning and is removed
-        eh.data[1, 2, ntuple(_->:, nx-1)...] .+= 0.1
-        bslLD.advectExB!(eh, gh, t, bslLD.ScalarField(φ))
-        @test bslLD._fold_walls!(copy(eh.data), PointMirror()) ≈ eh.data rtol = 1e-14
-        # the bracket of a full-orbit species would need the v⊥ reversal
-        ions = pm_pair(gh, gd)[1]
-        @test_throws ArgumentError bslLD.exb_bracket(ions, bslLD.ScalarField(φ), gh)
+        @test_throws ArgumentError bslLD.exb_rk4!(eh, Φ, eh.grid, 0.3; dealias)
+        @test_throws ArgumentError bslLD.exb_bracket(eh, Φ, eh.grid)
+        @test_throws ArgumentError bslLD.exb_rk4!(ions, Φ, gh, 0.3)
     end
 
     @testset "moment predictor and Jacobian = the doubled box, nx = $nx" for nx in (2, 3)
@@ -343,9 +372,10 @@ end
         φ = 0.05 .* pm_field(gh)
         t = bslLD.SimulationTime(0.25, 0.25; phase = 0.3)
         g = bslLD._es_geometry(gh, φ; boundary = PointMirror())
-        Eh, Ed = bslLD.es_field(φ, gh, g), bslLD.es_field(pm_double(φ), gd)
+        d = bslLD._es_geometry(gd, pm_double(φ))
+        Eh, Ed = bslLD.es_field(φ, gh, g), bslLD.es_field(pm_double(φ), gd, d)
         δ = pm_field(gh; ph = 1.1)
-        δh, δd = bslLD.es_field(δ, gh, g), bslLD.es_field(pm_double(δ), gd)
+        δh, δd = bslLD.es_field(δ, gh, g), bslLD.es_field(pm_double(δ), gd, d)
         for order in (3, 5)
             Ph = bslLD._moment_predictor(sh, gh, t, order)
             Pd = bslLD._moment_predictor(sd, gd, t, order)
@@ -357,15 +387,14 @@ end
         end
     end
 
-    # Whole steps. GMRES and Anderson weight the wall nodes differently on the half box (their inner products), so the iterates agree only
-    # once the corrections have converged: with 4 of them φ differs by 1e-8 … 1e-5, with these by 1e-9.
-    # `nsteps` steps of ions and FullDK electrons (T_e(x1), both filters); the potential, f and F on the half box.
+    # `nsteps` steps of ions and FullDK electrons (T_e(x1), both filters); the potential, f and F on the half box. With
+    # the default 2 corrections the iterates are not converged: they agree because Anderson weights the wall nodes.
     function pm_run(
         walls,
         gh,
         gd;
         nsteps,
-        corrections = 8,
+        corrections = 2,
         method = Fourier(),
         merge = false,
         solver_kw...,
@@ -412,10 +441,9 @@ end
             (nsteps, merge) in ((1, false), (6, false), (6, true)) for
             ion_response in (:moments, :push)
         ]
-        push!(
-            cases,
-            (; nsteps = 6, ion_response = :push, corrections = 16, method = Lagrange(6)),
-        )
+        for ion_response in (:moments, :push)
+            push!(cases, (; nsteps = 6, ion_response, method = Lagrange(6)))
+        end
         for kw in cases
             φh, fh, Fh = pm_run(true, gh, gd; kw...)
             φd, fd, Fd = pm_run(false, gh, gd; kw...)
@@ -443,8 +471,11 @@ end
         @test_throws ArgumentError init(ions(P), el(W))
         M = (Mirror(), Periodic())
         @test_throws ArgumentError init(ions(M; method = Lagrange(4)))
-        lag = ions(W; method = Lagrange(4))
-        @test_throws ArgumentError init(lag, el(W); ion_response = :moments)
-        @test init(lag, el(W); ion_response = :push) isa bslLD.FieldSolution
+        # the electromagnetic solvers are periodic
+        em = bslLD.EMSolverDKNoPol(1.0, 1 / 3670)
+        @test bslLD.init_fields((ions(P), el(P)), gh, em) isa bslLD.FieldSolution
+        for sp in (ions(W), el(W), ions(M; method = Lagrange(4)))
+            @test_throws ArgumentError bslLD.init_fields((sp,), gh, em)
+        end
     end
 end

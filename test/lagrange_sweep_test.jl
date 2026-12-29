@@ -19,15 +19,24 @@ import bslLD
         method = bslLD.Lagrange(W)
         xdirs = 1:length(grid.xaxes)
         ctxs = [bslLD._x_context(sp, grid, simTime, d, plan) for d in xdirs]
+        bcs = Iterators.repeated(bc)
         @test all(c -> bslLD._tiled(c, Val(W), bc, Float64), ctxs)   # the tiled path is exercised
-        bslLD._advect!(sp.dist, plan, method, bc, ctxs, xdirs; tiled)
+        bslLD._advect!(sp.dist, plan, method, bcs, ctxs, xdirs; tiled)
         if vsweep
             n = size(sp.data)[xdirs]
             e = bslLD.VectorField([
                 0.3 .+ 0.1 .* sin.(1:prod(n)) |> x -> reshape(x, n) for _ = 1:nv
             ])
             vctxs = [bslLD._v_context(sp, grid, simTime, e, d, plan) for d = 1:nv]
-            bslLD._advect!(sp.dist, plan, method, bc, vctxs, length(xdirs) .+ (1:nv); tiled)
+            bslLD._advect!(
+                sp.dist,
+                plan,
+                method,
+                bcs,
+                vctxs,
+                length(xdirs) .+ (1:nv);
+                tiled,
+            )
         end
         return copy(sp.data)
     end

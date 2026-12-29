@@ -38,8 +38,7 @@ end
 Full-f drift-kinetic model on the x axes of `field_grid` with a v∥ axis of `Nv` intervals (`Nv + 1`
 nodes) on ±`vmax` √max T_e, initialised as n(x) F_M(v∥; T_e(x1)) with the density `n` (a host or device array of the spatial
 shape) and a Maxwellian normalised on the grid at every x1. `T_e`: a number, a vector along x1, or a function of x1. Species: `Species(FullDK(grid, n; T_e); q = -1, m = μ)`.
-`boundary`: `Periodic()`, or point-mirror walls along x1, `(PointMirror(), Periodic(), Periodic())` ([`PointMirror`](@ref)); `n`,
-F and `T_e` are then on the half box. Only the E×B advection couples x1 nodes; it works on the doubled box internally.
+`boundary`: `Periodic()`, or walls along x1, `(PointMirror(), Periodic(), Periodic())` ([`PointMirror`](@ref)).
 The E×B advection needs b̂ = x̂3 (`field_grid.Bdir == 3`); it is integrated over the step by RK4
 with φ frozen and the 3/2-padded bracket `dealias` ([`Padded`](@ref); `Padded(; chunks)` trades memory for time).
 `vfilter`: nothing, or `(α, p)` of the filamentation filter exp(−α (|k_v|/k_v,max)^p) on the v∥ spectrum once per step
@@ -72,7 +71,7 @@ function FullDK(
     boundary = _x_boundaries(boundary, nx)
     any(b -> b isa Mirror, boundary) &&
         throw(ArgumentError("FullDK supports Periodic() and PointMirror(), not Mirror()"))
-    _check_x1_grid(field_grid, boundary[1])
+    _check_walls(field_grid, boundary, method, ())             # no streaming along x1
     size(n) == Tuple(length.(field_grid.xaxes)) || throw(
         ArgumentError(
             "density of size $(size(n)), grid $(Tuple(length.(field_grid.xaxes)))",
@@ -179,10 +178,10 @@ E×B advection of a drift species by the frozen potential `φ`, over `simTime.fr
 function advectExB!(sp::FullDKSpecies, grid::Grid, simTime::SimulationTime, φ::ScalarField)
     md = getfield(sp, :model)
     dt = _effective_dt(simTime)
-    exb_rk4!(md.dist, φ, md.grid, dt; md.dealias, boundary = md.boundary[1])
+    _exb_rk4!(md.dist, φ, md.grid, dt, md.dealias, md.boundary[1])
     return nothing
 end
-_exb_boundary(sp::FullDKSpecies) = sp.boundary[1]
+_exb_boundary(sp::FullDKSpecies, ::Padded) = sp.boundary[1]
 
 # Charge density q ∫F and the parallel current q (1/√m) ∫v F at index Bdir.
 function moments_at(sp::FullDKSpecies, grid::Grid, phase::Real)
