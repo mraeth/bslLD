@@ -56,6 +56,9 @@ Full-orbit kinetic model: the distribution `dist` on the phase-space grid, with 
 the rotating frame of the advectors. `method`: the default method of `advectX!` and
 `advectV!`, e.g. `Fourier(; chunks = 8)` for chunked sweeps or `Lagrange(W)`. `Kinetic(grid)` allocates f = 0 on the
 active backend, to be filled through the species: `sp.data .= backend_array(f)`.
+
+The boundaries of the x axes are those of the grid (`Grid(…; boundary)`, [`PointMirror`](@ref)). `Kinetic(grid)` checks
+that the method supports them (for the default `vdirs`); `Kinetic(dist)` has no grid, there the first push checks it.
 """
 struct Kinetic{DG<:DistributionGrid,MT} <: DistributionModel
     dist::DG
@@ -64,6 +67,7 @@ end
 Kinetic(dist::DistributionGrid; method = Fourier()) = Kinetic(dist, method)
 function Kinetic(grid::Grid; method = Fourier())
     NX, NV = length(grid.xaxes), length(grid.vaxes)
+    _check_walls(grid, method)
     sf = ScalarField(zeros(Tuple(length.((grid.xaxes..., grid.vaxes...)))))
     ID = grid isa CartGrid ? Cart : Polar
     return Kinetic(DistributionGridImpl{NX,NV,ID,typeof(sf)}(sf); method)

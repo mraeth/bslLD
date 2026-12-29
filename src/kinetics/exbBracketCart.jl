@@ -12,6 +12,9 @@
 # the leading axes (x1, x2) together, which every FFT backend can batch (rocFFT cannot batch a 1D
 # transform along x2 over axes on both sides of it).
 #
+# Point-mirror walls along x1 (boundaries.jl) are supported by the padded bracket of a drift-kinetic f(x, v∥): f and φ,
+# both even, are extended to the doubled box in the FFT buffers, so f and the RK4 stages stay on the half box.
+#
 # Time integration is left to the caller; `exb_euler!` provides a single fused explicit
 # stage from which multi-stage schemes can be built.
 
@@ -32,6 +35,7 @@ function ExBBracketPlan(
     grid::CartGrid,
 ) where {NX,NV,NXNV}
     _check_exb_grid(NX, grid)
+    _check_periodic(grid, "the collocation E×B bracket")
     xshape = ntuple(i -> length(grid.xaxes[i]), Val(NX))
     fhat = similar(f.data, ComplexF64)
     ghat = similar(f.data, ComplexF64, xshape)
@@ -76,6 +80,7 @@ function _exb_setup!(
     plan::ExBBracketPlan,
 ) where {NX,NV,NXNV}
     _check_exb_grid(NX, grid)
+    _check_periodic(grid, "the collocation E×B bracket")
     size(phi.data) == size(plan.ghat) || throw(
         ArgumentError(
             "potential of size $(size(phi.data)) does not match the spatial grid $(size(plan.ghat))",
@@ -182,15 +187,19 @@ end
 _pad_length(N) = 2nextprod((2, 3, 5), cld(3N, 4))
 
 # Buffers and in-place FFT plans of the padded bracket for a block of f (x1, x2, rest).
-struct PaddedBracketPlan{C,PF,PD,K}
+struct PaddedBracketPlan{C,PF,PD,K,B}
     fh::C        # spectrum of f
     d::C         # padded gradient ∂1f + i ∂2f, then the padded product (M1, M2, rest)
     pf::PF       # (forward, inverse) over x1, x2 of fh
     pd::PD       # same for d
     K::K         # i k1 − k2 on the padded axes (their extra modes are zero, so no Nyquist treatment is needed)
+    boundary::B  # of x1 (from the grid); with point-mirror walls all buffers are on the doubled box
 end
 
-function _pad_plan_block(fdata, s, grid)
+# `size_block`: the size of a block of f as stored.
+function _pad_plan_block(fdata, size_block, grid)
+    boundary = grid.boundary[1]
+    s = (_x1_nodes(size_block[1], boundary), Base.tail(size_block)...)
     M = _pad_length.(s[1:2])
     fh = similar(fdata, ComplexF64, s)
     d = similar(fdata, ComplexF64, (M..., s[3:end]...))
@@ -200,13 +209,14 @@ function _pad_plan_block(fdata, s, grid)
         collect(2π / (s[i] * grid.delta[i]) .* fftfreq(M[i], M[i])),
     )
     plans(a) = (plan_fft!(a, 1:2), plan_ifft!(a, 1:2))
-    return PaddedBracketPlan(fh, d, plans(fh), plans(d), _gradient_multiplier(k(1), k(2)))
+    K = _gradient_multiplier(k(1), k(2))
+    return PaddedBracketPlan(fh, d, plans(fh), plans(d), K, boundary)
 end
 
 # The block plan for `nb` slices along the last (velocity) axis of f, kept in the advection plan of f (and freed
 # with it by `release_advection_buffers!`).
 _get_pad_plan(f::DistributionGrid, grid::CartGrid, nb::Int) =
-    _buffer!(_get_plan(f, grid), (:padbracket, nb)) do
+    _buffer!(_get_plan(f, grid), (:padbracket, nb, grid.boundary[1])) do
         _pad_plan_block(f.data, (size(f.data)[1:(end-1)]..., nb), grid)
     end
 
@@ -217,7 +227,7 @@ _pad_scale(P::PaddedBracketPlan) = length(P.d) / length(P.fh)
 
 # Padded gradient ∂1g + i ∂2g of the x-shaped real g (once per push: φ is frozen).
 function _padded_gradient(g, P::PaddedBracketPlan)
-    ĝ = fft(complex(g), 1:2)
+    ĝ = fft(complex(_extended(g, P.boundary)), 1:2)
     G = _copy_kept!(similar(ĝ, (size(P.d)[1:2]..., size(ĝ)[3:end]...)), ĝ)
     return ifft(P.K .* G, 1:2) .* _pad_scale(P)
 end
@@ -229,7 +239,7 @@ function _exb_bracket_padded!(df, f, G, P::PaddedBracketPlan)
     for a = 1:nb:n
         w = min(a, n - nb + 1)
         r = w:(w+nb-1)
-        P.fh .= _last_view(f, r)
+        _extend!(P.fh, _last_view(f, r), P.boundary)
         P.pf[1] * P.fh
         _copy_kept!(P.d, P.fh)
         P.d .*= P.K
@@ -238,7 +248,7 @@ function _exb_bracket_padded!(df, f, G, P::PaddedBracketPlan)
         P.pd[1] * P.d
         _copy_kept!(P.fh, P.d)
         P.pf[2] * P.fh
-        _last_view(df, r) .= real.(P.fh)
+        _last_view(df, r) .= real.(_half(P.fh, P.boundary))
     end
     return df
 end
@@ -293,19 +303,33 @@ end
 """
     exb_rk4!(f, phi, grid, dt; dealias = Padded())
 
-Classical RK4 over `dt` for ∂f/∂t = {f, φ/B_0} with φ frozen; overwrites `f`. `dealias` selects the bracket:
-[`Padded`](@ref) (default) or [`Collocation`](@ref).
+Classical RK4 over `dt` for ∂f/∂t = {f, φ/B_0} with φ frozen; overwrites `f`, a species or a distribution.
+`dealias` selects the bracket: [`Padded`](@ref) (default) or [`Collocation`](@ref). A grid with walls needs a `FullDK`
+species and `Padded`; anything else is refused.
 """
 function exb_rk4!(
-    f::DistributionGrid{Float64,NX,NV,NXNV,Cart},
+    f::DistributionGrid,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real;
     dealias::Union{Collocation,Padded} = Padded(),
+)
+    # walls: whether the image reverses the velocity axes of f is not known here, and not implemented
+    _check_periodic(grid, "the E×B push of anything but a FullDK species")
+    return _exb_rk4!(f, phi, grid, dt, dealias)
+end
+
+# With the boundary of the grid; f(x, v∥) if it has walls.
+function _exb_rk4!(
+    f::DistributionGrid{Float64,NX,NV,NXNV,Cart},
+    phi,
+    grid,
+    dt,
+    dealias,
 ) where {NX,NV,NXNV}
     f0, k, acc = _rk4_buffers(f, grid)
-    f0 .= f.data
     rhs! = _exb_rhs(dealias, f, phi, grid)
+    f0 .= f.data
     rhs!(k, f)
     acc .= f0 .+ dt / 6 .* k.data
     for (c, w) in ((0.5, 1 / 3), (0.5, 1 / 3), (1.0, 1 / 6))

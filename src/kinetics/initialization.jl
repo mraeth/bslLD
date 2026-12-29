@@ -1,3 +1,4 @@
+# A kinetic species with f = Π initFuncx(x_d) Π initFuncv(v_d) on the grid; `method` as for `Kinetic`.
 function Distribution(
     grid::CartGrid,
     epsilon;
@@ -8,7 +9,9 @@ function Distribution(
     ),
     initFuncv = (v -> exp(-v^2 / 2) / sqrt(2 * pi)),
     initFuncv1 = initFuncv,
+    method = Fourier(),
 )
+    _check_walls(grid, method)
     fct_sp(x) = initFuncx(x)
     fct_v(v) = initFuncv(v)
     dx = [fct_sp.(x) for x in grid.xaxes]
@@ -23,7 +26,7 @@ function Distribution(
     NX = length(grid.xaxes)
     NV = length(grid.vaxes)
     dist = DistributionGridImpl{NX,NV,Cart,typeof(sf)}(sf)
-    return Species(m, q, dist)
+    return Species(m, q, Kinetic(dist; method))
 end
 
 function Distribution(

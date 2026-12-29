@@ -465,13 +465,13 @@ end
         xs = (Diagonal(ones(n)) - Bm) \ c
         x, y, Gs, Rs = zeros(n), zeros(n), Vector{Float64}[], Vector{Float64}[]
         for _ = 1:25
-            x = bslLD._anderson!(Gs, Rs, x, Bm * x .+ c)
+            x = bslLD._anderson!(Gs, Rs, x, Bm * x .+ c, 1)
             y = Bm * y .+ c
         end
         @test norm(y .- xs) > 1e-2 * norm(xs)               # plain: 0.11
         @test norm(x .- xs) < 1e-6 * norm(xs)               # 8.5e-9
         # two equal residuals in a row (the converged state): the plain iterate, no singular solve
         Gs, Rs = Vector{Float64}[], Vector{Float64}[]
-        @test all(_ -> bslLD._anderson!(Gs, Rs, xs, copy(xs)) == xs, 1:3)
+        @test all(_ -> bslLD._anderson!(Gs, Rs, xs, copy(xs), 1) == xs, 1:3)
     end
 end

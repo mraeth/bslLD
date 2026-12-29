@@ -5,28 +5,11 @@ PoissonSolver() = PoissonSolver(1.0)
 PoissonSolver(factor::Real) = PoissonSolver(float(factor))
 
 """
-    AdiabaticSolver(boundaries = (); order = 8)
+    AdiabaticSolver()
 
-`E = -∇ρ` (adiabatic electrons, no Poisson inversion). `boundaries[d]` selects the
-treatment of spatial axis `d`: `Periodic()` (default for missing entries), differentiated
-spectrally, or `Mirror()`, differentiated by PlasmaCore's `FD(order, Mirror())`, a centred
-finite difference whose ghosts are folded about the first and last node, so that `E_d = 0`
-on both walls. `order = 8` is bsl6d's 9-point stencil.
+`E = -∇ρ` (adiabatic electrons, no Poisson inversion), differentiated spectrally: periodic in every direction.
 """
-struct AdiabaticSolver{BC<:Tuple,O} <: AbstractFieldSolver
-    boundaries::BC
-    mirror_op::O    # FD(order, Mirror()), applied on Mirror() axes
-    function AdiabaticSolver(boundaries::Tuple = (); order::Integer = 8)
-        all(b -> b isa Periodic || b isa Mirror, boundaries) || throw(
-            ArgumentError("AdiabaticSolver boundaries must be Periodic() or Mirror()"),
-        )
-        op = FD(order, Mirror())
-        return new{typeof(boundaries),typeof(op)}(boundaries, op)
-    end
-end
-
-_derivative_op(s::AdiabaticSolver, d) =
-    d <= length(s.boundaries) && s.boundaries[d] isa Mirror ? s.mirror_op : Spectral()
+struct AdiabaticSolver <: AbstractFieldSolver end
 
 # ── AdiabaticSolver workspace ────────────────────────────────────────────────
 
@@ -45,6 +28,7 @@ function _make_adiabatic_workspace(rho::ScalarField, grid::Grid)
 end
 
 function _get_adiabatic_workspace(rho::ScalarField, grid::Grid)
+    _check_periodic(grid, "AdiabaticSolver")
     ndims_x = spatial_ndims(grid)
     key = (
         :adiabatic,
@@ -86,6 +70,7 @@ function _make_poisson_workspace(rho::ScalarField, grid::Grid)
 end
 
 function _get_poisson_workspace(rho::ScalarField, grid::Grid, factor::AbstractFloat)
+    _check_periodic(grid, "PoissonSolver")
     ndims_x = spatial_ndims(grid)
     key = (
         :poisson,
@@ -191,18 +176,11 @@ function solve_fields(moments::Moments, grid::Grid, solver::PoissonSolver)
     )
 end
 
-function solve_fields(moments::Moments, grid::Grid, solver::AdiabaticSolver)
+function solve_fields(moments::Moments, grid::Grid, ::AdiabaticSolver)
     ws = _get_adiabatic_workspace(moments.rho, grid)
     ndims_x = spatial_ndims(grid)
     for dir = 1:ndims_x
-        differentiate!(
-            ws.E_vf[dir],
-            moments.rho,
-            grid,
-            dir,
-            _derivative_op(solver, dir);
-            negate = true,
-        )
+        differentiate!(ws.E_vf[dir], moments.rho, grid, dir; negate = true)
     end
     return FieldSolution{typeof(ws.E_vf),typeof(ws.zero_phi)}(
         ws.E_vf,

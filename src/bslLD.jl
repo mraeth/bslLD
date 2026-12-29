@@ -7,6 +7,7 @@ using LinearAlgebra: BLAS, I, norm
 import LinearAlgebra: mul!
 
 import PlasmaCore: advance!   # extended in time_stepping.jl
+import PlasmaCore: has_walls  # extended in kinetics/boundaries.jl
 using PlasmaCore:
     # Backend infrastructure
     DEFAULT_BACKEND,
@@ -73,8 +74,8 @@ using PlasmaCore:
     # Derivative operators and boundary conditions
     FD,
     Spectral,
+    AbstractBoundary,
     Periodic,
-    Mirror,
     div,
     curl,
     spatial_ndims,
@@ -111,6 +112,7 @@ using PlasmaCore:
     backend_synchronize!
 
 include("kinetics/interpolation.jl")
+include("kinetics/boundaries.jl")
 include("kinetics/species.jl")
 include("kinetics/advectorCart.jl")
 include("kinetics/advectorFused.jl")
