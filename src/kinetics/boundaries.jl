@@ -1,5 +1,5 @@
-# Boundary conditions of the x axes. A model carries one per x direction (`sp.boundary[dir]`), and every operation along
-# x takes it from there. `Periodic()` is PlasmaCore's (documented in advectorCart.jl).
+# Boundary conditions of the x axes. The grid carries one per x direction (`grid.boundary[dir]`), and every operation
+# along x takes it from there. `Periodic()` is PlasmaCore's.
 #
 # With `PointMirror()` along x1 all arrays hold the half box [x_1, x_N1] (walls on the first and last node). An
 # operation that couples x1 nodes extends its input to the doubled periodic box (2N1 − 2 nodes), works there and
@@ -16,48 +16,47 @@ It is a symmetry of the magnetised dynamics, so the states of this half box are 
 periodic box of twice the length: density and potential are even under the image, the perpendicular electric field and
 currents odd.
 
-For x1 only, with all other directions periodic: `boundary = (PointMirror(), Periodic(), Periodic())` of
-[`Kinetic`](@ref) and [`FullDK`](@ref). The grid has the walls on its end nodes (`etaMax = L + Δx`; README, "Grid with
-walls"), b̂ = x̂3, and v⊥ axes symmetric about zero. x2 is reflected about its first node (−x2 on an axis that starts at
-0 or at −L2/2). The two wall nodes are their own images, so in sums over x1 they have weight 1/2.
+For x1 only, with all other directions periodic: `Grid(…; boundary = (PointMirror(), Periodic(), Periodic()))`, which
+puts the walls on `etaMin[1]` and `etaMax[1]`. It needs b̂ = x̂3, and v⊥ axes symmetric about zero. x2 is reflected about
+its first node (−x2 on an axis that starts at 0 or at −L2/2). The two wall nodes are their own images, so in sums over
+x1 they have weight 1/2, and an initial f must have this symmetry there ([`init_fields`](@ref) checks it). Profiles along
+x1 need zero slope at the walls, otherwise their continuation has a kink.
 Free streaming is exact with `Fourier()` (three velocity axes, the last one along b̂); `Lagrange(W)` interpolates.
 """
 struct PointMirror <: AbstractBoundary end
+has_walls(::PointMirror) = true
 
-# The boundaries of NX x directions as a tuple, from one boundary (for every direction) or one per direction.
-function _x_boundaries(boundary, NX)
-    b =
-        boundary isa Union{Tuple,AbstractVector} ? Tuple(boundary) :
-        ntuple(_ -> boundary, NX)
-    length(b) == NX && all(a -> a isa Union{Periodic,PointMirror}, b) || throw(
+# The boundaries this package supports.
+function _check_boundaries(grid)
+    b = grid.boundary
+    all(a -> a isa Periodic, b) && return nothing
+    length(b) >= 2 && b[1] isa PointMirror && all(a -> a isa Periodic, b[2:end]) || throw(
         ArgumentError(
-            "boundary = $boundary: need Periodic() or PointMirror() for each of the $NX x directions",
+            "the grid has the boundaries $b: supported are Periodic(), and PointMirror() along x1 only with all " *
+            "other directions periodic (at least x2)",
         ),
     )
-    if any(a -> a isa PointMirror, b)
-        NX >= 2 && b[1] isa PointMirror && all(a -> a isa Periodic, b[2:end]) || throw(
-            ArgumentError(
-                "boundary = $b: PointMirror() is supported along x1 only, with all other directions " *
-                "periodic (at least x2)",
-            ),
-        )
-    end
-    return b
+    return nothing
 end
+
+# For operations without walls.
+_check_periodic(grid, what) =
+    all(b -> b isa Periodic, grid.boundary) ||
+    throw(ArgumentError("$what is periodic, the grid has the boundaries $(grid.boundary)"))
 
 # Whether a velocity axis of physical direction `vdir` is a v⊥ axis, which the image reverses (b̂ = x̂3).
 @inline _is_perp(vdir) = vdir != 3
 
-# The checks of the walls in `boundary` against the grid and the method, for free streaming along the x axes `dirs` with
-# the velocity directions `vdirs`: at the construction of a model on a grid, and before a push changes f.
+# The checks of the boundaries of the grid, and of the grid and the method for its walls, for free streaming along the x
+# axes `dirs` with the velocity directions `vdirs`: at the construction of a model on a grid, and before a push changes f.
 function _check_walls(
     grid,
-    boundary,
     method,
     dirs = 1:length(grid.xaxes),
     vdirs = ntuple(identity, length(grid.vaxes)),
 )
-    boundary[1] isa PointMirror || return nothing
+    _check_boundaries(grid)
+    has_walls(grid, 1) || return nothing
     grid isa CartGrid || throw(ArgumentError("walls need a Cartesian grid"))
     grid.Bdir == 3 || throw(ArgumentError("PointMirror() needs b̂ = x̂3 (Bdir = 3)"))
     length(grid.xaxes[1]) >= 3 ||

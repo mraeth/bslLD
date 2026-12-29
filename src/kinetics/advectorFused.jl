@@ -111,8 +111,8 @@ function _fused_advect_x!(
     vdirs = _default_vdirs(grid),
     dirs = 1:length(grid.xaxes),
 )
-    boundary = sp.boundary[1]
-    _check_walls(grid, sp.boundary, Fourier(), dirs, vdirs)
+    _check_walls(grid, Fourier(), dirs, vdirs)
+    boundary = grid.boundary[1]
     f = sp.dist.data
     NX, ns = length(grid.xaxes), size(f)[end]
     plan = _get_plan(sp.dist, grid)

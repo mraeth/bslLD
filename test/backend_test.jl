@@ -47,11 +47,12 @@ function _backend_es_steps(walls)
     k1 = (walls ? π : 2π) / L[1]
     grid = bslLD.Grid(
         [zeros(3); fill(-vm, 3)],
-        [walls ? L[1] * N[1] / (N[1] - 1) : L[1]; L[2:3]...; fill(vm, 3)],
+        [L...; fill(vm, 3)],
         [N...; fill(Nv, 3)],
         3,
         1.0,
-        3,
+        3;
+        boundary,
     )
     x, y, z = collect.(grid.xaxes)
     v = collect(grid.vaxes[1])
@@ -61,7 +62,7 @@ function _backend_es_steps(walls)
         exp(0.2 * cos(k1 * (x1 + b))) * Ma * Mb * Mc for
         x1 in x, _ in y, _ in z, Ma in M, (b, Mb) in zip(v, M), Mc in M
     ]
-    ions = bslLD.Species(bslLD.Kinetic(grid; boundary); q = 1.0, m = 1.0)
+    ions = bslLD.Species(bslLD.Kinetic(grid); q = 1.0, m = 1.0)
     ions.data .= bslLD.backend_array(f)
     ne =
         _host(bslLD.compute_density(ions.dist, grid).data) .* [
@@ -74,7 +75,6 @@ function _backend_es_steps(walls)
             grid,
             bslLD.backend_array(ne);
             T_e = x1 -> 1 + 0.2cos(k1 * x1),
-            boundary,
             Nv = 15,
             vfilter = (36, 36),
             kyfilter = (0.5, 0.3, 2),
@@ -136,25 +136,26 @@ function _backend_cases()
     out["fused density"] = _host(n)
     # Point-mirror walls: the Fourier push (all axes, x1 alone), the Lagrange sweep, a merged pair, the E×B push.
     P = bslLD.Periodic()
-    W = (bslLD.PointMirror(), P, P)
-    function walled(method = bslLD.Fourier())
-        s = kinetic_species(grid)
-        return bslLD.Species(bslLD.Kinetic(s.dist; boundary = W, method); q = 1.0, m = 1.0)
-    end
+    gw = kinetic_grid([8, 6, 5, 6, 5, 4], 3; boundary = (bslLD.PointMirror(), P, P))
+    φw = kinetic_φ(gw)
+    walled(method = bslLD.Fourier()) =
+        bslLD.Species(bslLD.Kinetic(kinetic_species(gw).dist; method); q = 1.0, m = 1.0)
     for method in (bslLD.Fourier(), bslLD.Lagrange(4)), dirs in ((), (1,))
         s = walled(method)
-        bslLD.advectX!(s, grid, t, dirs...)
+        bslLD.advectX!(s, gw, t, dirs...)
         out["walls $method $dirs f"] = _host(s.data)
     end
     s = walled()
-    out["walls fused density"] = _host(bslLD._fused_advect_x!(s, grid, (t1, t2)))
+    out["walls fused density"] = _host(bslLD._fused_advect_x!(s, gw, (t1, t2)))
     out["walls fused f"] = _host(s.data)
-    n = 1 .+ circshift(φ.data, (1, 0, 0)) .^ 2           # not a function of φ, whose bracket would vanish
-    model = bslLD.FullDK(grid, n; T_e = 1.0, Nv = 6, boundary = W)
+    n = 1 .+ circshift(φw.data, (1, 0, 0)) .^ 2           # not a function of φw, whose bracket would vanish
+    model = bslLD.FullDK(gw, n; T_e = 1.0, Nv = 6)
     s = bslLD.Species(model; q = -1.0, m = 1.0)
     F0 = _host(s.data)
-    bslLD.exb_rk4!(s, φ, s.grid, 0.5; dealias = bslLD.Padded(chunks = 4))
+    bslLD.exb_rk4!(s, φw, s.grid, 0.5; dealias = bslLD.Padded(chunks = 4))
     out["walls exb_rk4 ΔF"] = _host(s.data) .- F0
+    E1 = bslLD.es_field(φw.data, gw)
+    foreach(a -> out["walls es_field $a"] = _host(E1[a].data), 1:3)
     # Moments.
     sp = kinetic_species(grid)
     out["density"] = Array(bslLD.compute_density(sp.dist, grid).data)

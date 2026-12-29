@@ -14,9 +14,9 @@ import bslLD
 
     function run_sweeps(tiled, grid, nv, W, bc; vsweep = true, xdirs = 1:length(grid.xaxes))
         simTime = bslLD.SimulationTime(0.21, 0.21)
-        sp = rough!(bslLD.Distribution(grid, 0.0), 1.0)
-        plan = bslLD._get_plan(sp.dist, grid)
         method = bslLD.Lagrange(W)
+        sp = rough!(bslLD.Distribution(grid, 0.0; method), 1.0)
+        plan = bslLD._get_plan(sp.dist, grid)
         ctxs = [bslLD._x_context(sp, grid, simTime, d, plan) for d in xdirs]
         bcs = Iterators.repeated(bc)
         @test all(c -> bslLD._tiled(c, Val(W), bc, Float64), ctxs)   # the tiled path is exercised
@@ -58,7 +58,8 @@ import bslLD
             [16, 6, 6, 6],
             2,
             1.0,
-            3,
+            3;
+            boundary = (bslLD.PointMirror(), bslLD.Periodic()),
         )
         bc = bslLD.PointMirror()
         run(tiled) = run_sweeps(tiled, grid, 2, W, bc; vsweep = false, xdirs = 1:1)
@@ -94,9 +95,10 @@ import bslLD
             [14, 12, 6, 6],
             2,
             1.0,
-            3,
+            3;
+            boundary = (bslLD.PointMirror(), bslLD.Periodic()),
         )
-        sp = rough!(bslLD.Distribution(grid, 0.0), 2.0)
+        sp = rough!(bslLD.Distribution(grid, 0.0; method = bslLD.Lagrange(W)), 2.0)
         plan = bslLD._get_plan(sp.dist, grid)
         ctx = bslLD._x_context(sp, grid, bslLD.SimulationTime(1.2, 1.2), 1, plan)
         @test bslLD._mirror_shift_bound(ctx) > 3

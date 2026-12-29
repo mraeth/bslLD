@@ -77,6 +77,7 @@ function _make_em_vacuum_workspace(arr::AbstractArray, grid::Grid, ncomp::Int)
 end
 
 function _get_em_vacuum_workspace(sol::FieldSolution, grid::Grid)
+    _check_periodic(grid, "EMSolverVacuum")
     arr = sol.E[1].data
     ndims_x = spatial_ndims(grid)
     ncomp = ncomponents(sol.E)

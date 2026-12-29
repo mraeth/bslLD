@@ -7,6 +7,7 @@ using LinearAlgebra: BLAS, I, norm
 import LinearAlgebra: mul!
 
 import PlasmaCore: advance!   # extended in time_stepping.jl
+import PlasmaCore: has_walls  # extended in kinetics/boundaries.jl
 using PlasmaCore:
     # Backend infrastructure
     DEFAULT_BACKEND,

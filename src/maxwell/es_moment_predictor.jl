@@ -73,7 +73,7 @@ function _moment_predictor(
     p½ = substep(simTime, grid, 0, 1).phase             # of the kick
     p¾ = substep(simTime, grid, 1 / 2, 1).phase         # of the second X(dt/2)
     vτ = thermal_velocity(sp) * dt / 2
-    b1 = sp.boundary[1]
+    b1 = grid.boundary[1]
     key = (:moment_tables, typeof(f), size(f), Tuple(grid.delta), order, vτ, b1)
     return _MomentPredictor(
         _ep_moments(sp, grid, p¾, _ep_monomials(order)),
@@ -118,7 +118,7 @@ function _ep_tables(f, grid, mons, vτ, boundary)
     nx = length(grid.xaxes)
     x = zeros(_x1_nodes(length(grid.xaxes[1]), boundary), length.(grid.xaxes)[2:end]...)
     S = ntuple(3) do d
-        k = d <= nx ? spectral_wavenumbers(x, grid, d) : zeros(1)     # no x3 axis: k = 0
+        k = d <= nx ? spectral_wavenumbers(x, grid.delta[d], d) : zeros(1)     # no x3 axis: k = 0
         s = [(-vτ * im * κ)^α[d] / factorial(α[d]) for κ in k, α in mons]
         up(reshape(s, ntuple(i -> i == d ? length(k) : 1, nx)..., :))
     end

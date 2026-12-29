@@ -35,6 +35,7 @@ function ExBBracketPlan(
     grid::CartGrid,
 ) where {NX,NV,NXNV}
     _check_exb_grid(NX, grid)
+    _check_periodic(grid, "the collocation E×B bracket")
     xshape = ntuple(i -> length(grid.xaxes[i]), Val(NX))
     fhat = similar(f.data, ComplexF64)
     ghat = similar(f.data, ComplexF64, xshape)
@@ -79,6 +80,7 @@ function _exb_setup!(
     plan::ExBBracketPlan,
 ) where {NX,NV,NXNV}
     _check_exb_grid(NX, grid)
+    _check_periodic(grid, "the collocation E×B bracket")
     size(phi.data) == size(plan.ghat) || throw(
         ArgumentError(
             "potential of size $(size(phi.data)) does not match the spatial grid $(size(plan.ghat))",
@@ -191,11 +193,12 @@ struct PaddedBracketPlan{C,PF,PD,K,B}
     pf::PF       # (forward, inverse) over x1, x2 of fh
     pd::PD       # same for d
     K::K         # i k1 − k2 on the padded axes (their extra modes are zero, so no Nyquist treatment is needed)
-    boundary::B  # of x1; with point-mirror walls all buffers are on the doubled box
+    boundary::B  # of x1 (from the grid); with point-mirror walls all buffers are on the doubled box
 end
 
 # `size_block`: the size of a block of f as stored.
-function _pad_plan_block(fdata, size_block, grid, boundary = Periodic())
+function _pad_plan_block(fdata, size_block, grid)
+    boundary = grid.boundary[1]
     s = (_x1_nodes(size_block[1], boundary), Base.tail(size_block)...)
     M = _pad_length.(s[1:2])
     fh = similar(fdata, ComplexF64, s)
@@ -212,9 +215,9 @@ end
 
 # The block plan for `nb` slices along the last (velocity) axis of f, kept in the advection plan of f (and freed
 # with it by `release_advection_buffers!`).
-_get_pad_plan(f::DistributionGrid, grid::CartGrid, nb::Int, boundary = Periodic()) =
-    _buffer!(_get_plan(f, grid), (:padbracket, nb, boundary)) do
-        _pad_plan_block(f.data, (size(f.data)[1:(end-1)]..., nb), grid, boundary)
+_get_pad_plan(f::DistributionGrid, grid::CartGrid, nb::Int) =
+    _buffer!(_get_plan(f, grid), (:padbracket, nb, grid.boundary[1])) do
+        _pad_plan_block(f.data, (size(f.data)[1:(end-1)]..., nb), grid)
     end
 
 _last_view(a, r) = view(a, ntuple(_ -> Colon(), ndims(a) - 1)..., r)
@@ -282,18 +285,12 @@ function _check_exb_grid(NX, grid)
     return nothing
 end
 
-_exb_rhs(::Collocation, f, phi, grid, ::Periodic) =
+_exb_rhs(::Collocation, f, phi, grid) =
     (plan = _get_exb_plan(f, grid); (k, f) -> exb_bracket!(k, f, phi, grid, plan))
 
-function _exb_rhs(
-    d::Padded,
-    f::DistributionGrid{Float64,NX},
-    phi,
-    grid,
-    boundary,
-) where {NX}
+function _exb_rhs(d::Padded, f::DistributionGrid{Float64,NX}, phi, grid) where {NX}
     _check_exb_grid(NX, grid)
-    P = _get_pad_plan(f, grid, cld(size(f.data)[end], d.chunks), boundary)
+    P = _get_pad_plan(f, grid, cld(size(f.data)[end], d.chunks))
     G = _padded_gradient(phi.data ./ grid.b0, P)
     return (k, f) -> _exb_bracket_padded!(k.data, f.data, G, P)
 end
@@ -306,29 +303,32 @@ end
 """
     exb_rk4!(f, phi, grid, dt; dealias = Padded())
 
-Classical RK4 over `dt` for ∂f/∂t = {f, φ/B_0} with φ frozen; overwrites `f`, a species or a distribution (which is
-taken as periodic). `dealias` selects the bracket: [`Padded`](@ref) (default) or [`Collocation`](@ref) (periodic x
-only).
+Classical RK4 over `dt` for ∂f/∂t = {f, φ/B_0} with φ frozen; overwrites `f`, a species or a distribution.
+`dealias` selects the bracket: [`Padded`](@ref) (default) or [`Collocation`](@ref). A grid with walls needs a `FullDK`
+species and `Padded`; anything else is refused.
 """
-exb_rk4!(
+function exb_rk4!(
     f::DistributionGrid,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real;
     dealias::Union{Collocation,Padded} = Padded(),
-) = _exb_rk4!(f, phi, grid, dt, dealias, Periodic())
+)
+    # walls: whether the image reverses the velocity axes of f is not known here, and not implemented
+    _check_periodic(grid, "the E×B push of anything but a FullDK species")
+    return _exb_rk4!(f, phi, grid, dt, dealias)
+end
 
-# With the boundary of x1.
+# With the boundary of the grid; f(x, v∥) if it has walls.
 function _exb_rk4!(
     f::DistributionGrid{Float64,NX,NV,NXNV,Cart},
     phi,
     grid,
     dt,
     dealias,
-    boundary,
 ) where {NX,NV,NXNV}
     f0, k, acc = _rk4_buffers(f, grid)
-    rhs! = _exb_rhs(dealias, f, phi, grid, boundary)
+    rhs! = _exb_rhs(dealias, f, phi, grid)
     f0 .= f.data
     rhs!(k, f)
     acc .= f0 .+ dt / 6 .* k.data
@@ -341,36 +341,29 @@ function _exb_rk4!(
     return f
 end
 
-# Species forwarding overloads. Walls need the padded bracket and a drift-kinetic species (`_exb_boundary` of FullDK,
-# dk_full.jl): the collocation bracket is periodic, and that of a full-orbit f would need the v⊥ reversal of the image.
-function _exb_periodic(sp::DistSpecies)
-    all(b -> b isa Periodic, sp.boundary) ||
-        throw(ArgumentError("the E×B bracket supports walls only for FullDK with Padded()"))
-    return sp.dist
-end
-_exb_boundary(sp::DistSpecies, dealias) = (_exb_periodic(sp); Periodic())
-ExBBracketPlan(sp::DistSpecies, grid::CartGrid) = ExBBracketPlan(_exb_periodic(sp), grid)
-_get_exb_plan(sp::DistSpecies, grid::CartGrid) = _get_exb_plan(_exb_periodic(sp), grid)
+# Species forwarding overloads
+ExBBracketPlan(sp::DistSpecies, grid::CartGrid) = ExBBracketPlan(sp.dist, grid)
+_get_exb_plan(sp::DistSpecies, grid::CartGrid) = _get_exb_plan(sp.dist, grid)
 exb_bracket(sp::DistSpecies, phi::ScalarField, grid::CartGrid) =
-    exb_bracket(_exb_periodic(sp), phi, grid)
+    exb_bracket(sp.dist, phi, grid)
 exb_bracket!(
     df::DistributionGrid,
     sp::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     plan::ExBBracketPlan,
-) = exb_bracket!(df, _exb_periodic(sp), phi, grid, plan)
+) = exb_bracket!(df, sp.dist, phi, grid, plan)
 exb_bracket!(df::DistributionGrid, sp::DistSpecies, phi::ScalarField, grid::CartGrid) =
-    exb_bracket!(df, _exb_periodic(sp), phi, grid)
+    exb_bracket!(df, sp.dist, phi, grid)
 exb_bracket!(
     df::DistSpecies,
     f_in::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     plan::ExBBracketPlan,
-) = exb_bracket!(df.dist, _exb_periodic(f_in), phi, grid, plan)
+) = exb_bracket!(df.dist, f_in.dist, phi, grid, plan)
 exb_bracket!(df::DistSpecies, f_in::DistSpecies, phi::ScalarField, grid::CartGrid) =
-    exb_bracket!(df.dist, _exb_periodic(f_in), phi, grid)
+    exb_bracket!(df.dist, f_in.dist, phi, grid)
 exb_euler!(
     f_out::DistributionGrid,
     sp::DistSpecies,
@@ -378,14 +371,14 @@ exb_euler!(
     grid::CartGrid,
     dt::Real,
     plan::ExBBracketPlan,
-) = exb_euler!(f_out, _exb_periodic(sp), phi, grid, dt, plan)
+) = exb_euler!(f_out, sp.dist, phi, grid, dt, plan)
 exb_euler!(
     f_out::DistributionGrid,
     sp::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real,
-) = exb_euler!(f_out, _exb_periodic(sp), phi, grid, dt)
+) = exb_euler!(f_out, sp.dist, phi, grid, dt)
 exb_euler!(
     f_out::DistSpecies,
     f_in::DistSpecies,
@@ -393,21 +386,13 @@ exb_euler!(
     grid::CartGrid,
     dt::Real,
     plan::ExBBracketPlan,
-) = exb_euler!(f_out.dist, _exb_periodic(f_in), phi, grid, dt, plan)
+) = exb_euler!(f_out.dist, f_in.dist, phi, grid, dt, plan)
 exb_euler!(
     f_out::DistSpecies,
     f_in::DistSpecies,
     phi::ScalarField,
     grid::CartGrid,
     dt::Real,
-) = exb_euler!(f_out.dist, _exb_periodic(f_in), phi, grid, dt)
-function exb_rk4!(
-    sp::DistSpecies,
-    phi::ScalarField,
-    grid::CartGrid,
-    dt::Real;
-    dealias::Union{Collocation,Padded} = Padded(),
-)
-    _exb_rk4!(sp.dist, phi, grid, dt, dealias, _exb_boundary(sp, dealias))
-    return sp
-end
+) = exb_euler!(f_out.dist, f_in.dist, phi, grid, dt)
+exb_rk4!(sp::DistSpecies, phi::ScalarField, grid::CartGrid, dt::Real; kw...) =
+    (exb_rk4!(sp.dist, phi, grid, dt; kw...); sp)

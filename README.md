@@ -114,50 +114,44 @@ bslLD.advectX!(f, grid, simTime, 2; vdirs = (2,))
 ```
 
 `vdirs` must hold `NV` distinct directions in 1:3 (a tuple, so that it reaches the GPU kernels); anything
-else raises an `ArgumentError`. It combines with `method` and the boundaries of the species.
+else raises an `ArgumentError`. It combines with `method` and the boundaries of the grid.
 
 ### Boundary conditions
 
-The boundaries belong to the model: `Kinetic` and `FullDK` take `boundary`, one per x direction (or one for all directions;
-default `Periodic()`), and every operation takes them from the species. Velocity axes are periodic.
+The boundaries belong to the grid: `Grid` takes `boundary`, one per x direction (or one for all directions; default
+`Periodic()`), and everything that couples x nodes takes them from there. Velocity axes are periodic.
 
 ```julia
-P = bslLD.Periodic()
-ions = bslLD.Species(bslLD.Kinetic(grid; boundary = (bslLD.PointMirror(), P, P)); q = 1.0, m = 1.0)   # 3 x axes
+P    = bslLD.Periodic()
+grid = bslLD.Grid([0.0, 0, 0, -v, -v, -v], [Lx, Ly, Lz, v, v, v], [Nx, Ny, Nz, Nv, Nv, Nv], 3, 1.0, 3;
+                  boundary = (bslLD.PointMirror(), P, P))
+ions = bslLD.Species(bslLD.Kinetic(grid); q = 1.0, m = 1.0)
 bslLD.advectX!(ions, grid, simTime)      # all directions, each with its boundary
 bslLD.advectX!(ions, grid, simTime, 1)   # one direction
 ```
 
-`PointMirror()`: walls at the first and last x1 node with the image `(x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥)`, the rotation by
-π about the wall line around `b̂ = x̂3`.
+The spacing follows the boundary. A periodic axis has `Δx = Lx/Nx` and excludes `etaMax`. An axis with walls has
+`Δx = Lx/(Nx - 1)`, with the walls on its first and last node, `etaMin` and `etaMax`. Velocity axes have `Nv + 1` nodes.
+
+`PointMirror()`: walls with the image `(x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥)`, the rotation by π about the wall line around
+`b̂ = x̂3`.
 
 - It is a symmetry of the magnetised dynamics: this half box has the point-symmetric states of the periodic box of twice
   the length. All arrays (f, moments, φ, E, profiles) are on the half box; the doubled box is internal.
 - On x1 only, with all other directions periodic (at least x2), `b̂ = x̂3`, and v⊥ axes symmetric about zero. x2 is
   reflected about its first node.
+- The initial f must have the symmetry on the walls, f(x_w, x2, v⊥) = f(x_w, −x2, −v⊥): `init_fields` refuses a violation
+  above 1e-10 of max f. So a perturbation vanishes on the walls or is symmetrised there, and the profiles of a kinetic
+  equilibrium n(x1 + v2/Ω) are continued evenly beyond them. n and T need zero slope at the walls (a kink otherwise, not checked).
 - Free streaming is exact with `Fourier()` (three velocity axes). `Lagrange(W)` interpolates; its shifts must not reach
   beyond the opposite wall (checked).
-- Supported by the charge-form step (below) and by `FullDK`. The other field solvers are periodic: `init_fields` refuses
-  species with walls, but `solve_fields` sees only the moments, not the boundaries, and takes a half box as periodic.
+- Supported by the charge-form step (below) and by `FullDK`. The other field solvers, the E×B push of other species and the
+  spectral operators are periodic and refuse a grid with walls.
 - Sums over x1 (particle numbers, energies) need weight 1/2 on the two wall nodes.
 
-Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: set the `boundary` of the model
-(`Kinetic(…; boundary)`, or `Distribution(…; boundary, method)`). The specular wall `Mirror()` is removed, in the advection
-and in `AdiabaticSolver`: across B it is not a symmetry of the magnetised dynamics for modes that vary along the wall. Walls
-along B and walls with a single x axis went with it.
-
-#### Grid with walls
-
-`Grid` excludes the upper bound `etaMax` from x-axes (the periodic convention) and includes it in
-v-axes. For walls at `0` and `Lx` on the `N` nodes `0, Δx, …, Lx`, pass `etaMax = Lx + Δx` with
-`Δx = Lx/(N-1)`:
-
-```julia
-Lx, N = 2pi, 65                         # N nodes including both walls
-dx    = Lx / (N - 1)
-grid  = bslLD.Grid([0.0, 0.0, -vmax, -vmax], [Lx + dx, Ly, vmax, vmax], [N, Ny, Nv, Nv], 2, 1.0, 3)
-# grid.xaxes[1] == 0:dx:Lx; velocity axes have Nv + 1 nodes, symmetric about 0
-```
+Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: set the `boundary` of the grid. The specular wall
+`Mirror()` is removed, in the advection and in `AdiabaticSolver`: across B it is not a symmetry of the magnetised dynamics
+for modes that vary along the wall. Walls along B and walls with a single x axis went with it.
 
 ## Field Solvers
 
@@ -182,8 +176,8 @@ Ex  = sol.E[1]   # ScalarField
 `step_es_charge_form!(species, sol, grid, solver, simTime; damping_rate, corrections)` advances kinetic species and one
 drift-kinetic species by an X–C–X step with quasineutrality, including the polarisation density of the drift species,
 imposed at t^{n+1}. The E×B response of the drift species is in the stage operator (implicit), which removes the
-fast-wave limit on Δt. x1 may carry an arbitrary profile n₀(x1). The fields are periodic, or have point-mirror walls along x1:
-the solver takes the boundaries from the species, which must agree.
+fast-wave limit on Δt. x1 may carry an arbitrary profile n₀(x1). The fields are periodic, or have point-mirror walls along x1,
+as the grid has.
 
 ```julia
 el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, 3/2-padded
@@ -208,7 +202,8 @@ end
 - `step_es_charge_form!(…; merge_free = true)` fuses the free streamings of this step and the next (faster) and leaves the ion f
   half a free step ahead: use it only on steps after which f is not read (`merge_free = !output`). φ, E and the electrons are at
   t^{n+1} in any case, and the last step of `simTime` is never merged. Only ions with the method `Fourier` are merged.
-- Walls: `boundary = (PointMirror(), Periodic(), Periodic())` on both `Kinetic` and `FullDK` (see Boundary conditions).
+- Walls: `boundary = (PointMirror(), Periodic(), Periodic())` on the grid (see Boundary conditions).
+- `es_field(φ, grid)` is E = −∇φ of an array φ with the boundaries of the grid, e.g. of a saved potential (`sol.E` holds it at t).
 - Runs on the backend of the field arrays (CPU, CUDA, AMDGPU).
 
 ### Darwin / hybrid-kinetic (EM, low-frequency)
@@ -285,7 +280,7 @@ bslLD/
 │   │   ├── moment_response.jl         # moment responses of a distribution
 │   │   ├── exbBracketCart.jl          # E×B bracket (Cartesian)
 │   │   ├── interpolation.jl           # arbitrary-order Lagrange weights (uniform grid)
-│   │   ├── boundaries.jl              # PointMirror, boundaries of a model, extension to the doubled box
+│   │   ├── boundaries.jl              # PointMirror, checks of the boundaries, extension to the doubled box
 │   │   ├── species.jl                 # Species (mass, charge, model), Kinetic
 │   │   ├── advectorCart.jl            # BSL advection (Cartesian, KernelAbstractions)
 │   │   ├── advectorFused.jl           # streaming over all x axes in one FFT (advectX! without a direction, merge_free)

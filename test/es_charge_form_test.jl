@@ -404,7 +404,7 @@ end
             i = 1:8, j = 1:8, l = 1:4
         ]
         φ = bslLD.ScalarField(φa)
-        Ef = bslLD.es_field(φa, grid, bslLD._es_geometry(grid))
+        Ef = bslLD.es_field(φa, grid)
         E = bslLD.VectorField([bslLD.ScalarField(Ef[d].data) for d = 1:3])
         n0 = [exp(0.05L / 2π * sin(2π * x[i] / L)) for i = 1:8, j = 1:8, l = 1:4]
         fresh() = bslLD.Species(bslLD.FullDK(grid, n0; T_e = 1.0, Nv = 16); q = -1.0, m = μ)

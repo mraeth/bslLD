@@ -5,18 +5,18 @@ include("fixtures.jl")
 using Test
 using bslLD: Periodic, PointMirror, Fourier, Lagrange
 
-const PM_WALLS3 = (PointMirror(), Periodic(), Periodic())
+pm_walls(nx) = (PointMirror(), Periodic(), Periodic())[1:nx]
 pm_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
 
 # nx x axes and three v axes: the half box [0, L] (N1 nodes, walls on nodes 1 and N1) and the doubled box [0, 2L).
 function pm_grids(nx = 3; N1 = 9, Ny = 6, Nz = 4, Nv = 8, vm = 5.0, L = 12.0, Lz = 300.0)
     N, Ls = [Ny, Nz][1:(nx-1)], [9.0, Lz][1:(nx-1)]
     lo, v, Nvs = [zeros(nx); fill(-vm, 3)], fill(vm, 3), fill(Nv, 3)
-    gh = bslLD.Grid(lo, [L + L / (N1 - 1); Ls; v], [N1; N; Nvs], nx, 1.0, 3)
+    gh = bslLD.Grid(lo, [L; Ls; v], [N1; N; Nvs], nx, 1.0, 3; boundary = pm_walls(nx))
     gd = bslLD.Grid(lo, [2L; Ls; v], [2N1 - 2; N; Nvs], nx, 1.0, 3)
     return gh, gd
 end
-pm_lengths(gh) = (gh.max[1] - gh.delta[1], gh.max[2:length(gh.xaxes)]...)
+pm_lengths(gh) = Tuple(gh.max[1:length(gh.xaxes)])
 
 # s times the nodes `i1` of x1 at −x2, with the v⊥ axes `flip` (array dimensions) reversed.
 function pm_image(a, i1, s, flip)
@@ -81,7 +81,6 @@ function pm_ions(gh; ε = 0.1)
     pm_symmetric!(f; flip = (4, 5))
     return nx == 3 ? f : dropdims(f; dims = 3)
 end
-pm_walls(nx) = PM_WALLS3[1:nx]
 function pm_species(grid, f; kw...)
     sp = bslLD.Species(bslLD.Kinetic(grid; kw...); q = 1.0, m = 1.0)
     sp.data .= f
@@ -90,33 +89,43 @@ end
 # The half-box species and the periodic one on the doubled box.
 function pm_pair(gh, gd; ε = 0.1, method = Fourier())
     f = pm_ions(gh; ε)
-    return pm_species(gh, f; boundary = pm_walls(length(gh.xaxes)), method),
-    pm_species(gd, pm_double_f(f); method)
+    return pm_species(gh, f; method), pm_species(gd, pm_double_f(f); method)
 end
 
 @testset "point-mirror walls" begin
-    @testset "boundaries of the model" begin
-        gh, _ = pm_grids()
-        K(b; kw...) = bslLD.Kinetic(gh; boundary = b, kw...)
+    @testset "the boundaries come from the grid" begin
+        gh, gd = pm_grids()
         P, W = Periodic(), PointMirror()
-        @test bslLD.Kinetic(gh).boundary === (P, P, P)
-        @test K(PM_WALLS3).boundary === PM_WALLS3 && K(PM_WALLS3).method === Fourier()
-        @test bslLD.backend_copy(K(PM_WALLS3)).boundary === PM_WALLS3
-        @test bslLD.Species(K(PM_WALLS3); q = 1, m = 1).boundary === PM_WALLS3
-        M = parentmodule(Periodic).Mirror()                          # PlasmaCore's specular wall is refused
-        for b in ((W, P), W, (P, W, P), (W, W, P), M, (M, P, P), (P, P, :wall), 1)
-            @test_throws ArgumentError K(b; method = Lagrange(4))
+        x1 = gh.xaxes[1]
+        @test (length(x1), first(x1), last(x1), gh.delta[1]) == (9, 0.0, 12.0, 1.5)     # nodes on both walls
+        @test gd.boundary === (P, P, P)
+        n(g) = ones(Tuple(length.(g.xaxes)))
+        for g in (gh, gd)
+            dk = bslLD.FullDK(g, n(g); T_e = 1.0)
+            @test dk.grid.boundary === g.boundary && dk.grid.xaxes == g.xaxes
         end
-        g1 = bslLD.Grid([0.0, -1, -1, -1], [1.0, 1, 1, 1], [8, 4, 4, 4], 1)
-        @test_throws ArgumentError bslLD.Kinetic(g1; boundary = (W,))          # no x2
-        n = ones(Tuple(length.(gh.xaxes)))
-        @test bslLD.FullDK(gh, n; T_e = 1.0, boundary = PM_WALLS3).boundary === PM_WALLS3
-        @test bslLD.FullDK(gh, n; T_e = 1.0).boundary === (P, P, P)
-        @test_throws ArgumentError bslLD.FullDK(gh, n; T_e = 1.0, boundary = M)
+        grid(b) =
+            bslLD.Grid(zeros(6) .- [0, 0, 0, 1, 1, 1], ones(6), fill(4, 6), 3; boundary = b)
+        M = parentmodule(Periodic).Mirror()                          # PlasmaCore's specular wall is refused
+        for b in (W, (P, W, P), (W, W, P), M, (M, P, P), (P, M, P))
+            g = grid(b)
+            sp = bslLD.Species(1.0, 1.0, bslLD.Distribution(grid(P), 0.0).dist)
+            @test_throws ArgumentError bslLD.Kinetic(g; method = Lagrange(4))
+            @test_throws ArgumentError bslLD.Kinetic(g)
+            @test_throws ArgumentError bslLD.Distribution(g, 0.0)
+            @test_throws ArgumentError bslLD.FullDK(g, n(g); T_e = 1.0)
+            @test_throws ArgumentError bslLD.advectX!(sp, g, step_part(g, 0.01, 0, 1))
+            @test_throws ArgumentError bslLD.es_field(n(g), g)
+        end
+        g1 = bslLD.Grid([0.0, -1, -1, -1], [1.0, 1, 1, 1], [8, 4, 4, 4], 1; boundary = W)
+        @test_throws ArgumentError bslLD.Kinetic(g1)          # no x2
+        # the models take no boundary
+        @test_throws MethodError bslLD.Kinetic(gh; boundary = pm_walls(3))
+        @test_throws MethodError bslLD.FullDK(gh, n(gh); T_e = 1.0, boundary = pm_walls(3))
+        @test_throws MethodError bslLD.Distribution(gh, 0.0; boundary = pm_walls(3))
     end
 
     @testset "unsupported grids: an error at construction, or at the first push without a grid" begin
-        W = pm_walls(2)
         # 2x3v grid with one axis changed
         grid(; v1 = 1.0, v3 = 1.0, x2 = 0.0, Bdir = 3) = bslLD.Grid(
             [0.0, x2, -1, -1, -1],
@@ -124,10 +133,11 @@ end
             [8, 4, 4, 4, 4],
             2,
             1.0,
-            Bdir,
+            Bdir;
+            boundary = pm_walls(2),
         )
         lo, hi = [0.0, 0, -1, -1], [1.0, 1, 1, 1]
-        two_v = bslLD.Grid(lo, hi, [8, 4, 4, 4], 2, 1.0, 3)
+        two_v = bslLD.Grid(lo, hi, [8, 4, 4, 4], 2, 1.0, 3; boundary = pm_walls(2))
         all_methods = (Fourier(), Lagrange(4))
         for (g, methods) in (
             (grid(; v1 = 2.0), all_methods),              # a skew v⊥ axis has no image
@@ -135,39 +145,71 @@ end
             (two_v, (Fourier(),)),                        # the fused push needs three v axes
         )
             for method in methods
-                kw = (; boundary = W, method)
-                @test_throws ArgumentError bslLD.Kinetic(g; kw...)
-                @test_throws ArgumentError bslLD.Distribution(g, 0.0; kw...)
-                dist = bslLD.Distribution(g, 0.0).dist
-                sp = bslLD.Species(bslLD.Kinetic(dist; kw...); q = 1.0, m = 1.0)
+                @test_throws ArgumentError bslLD.Kinetic(g; method)
+                @test_throws ArgumentError bslLD.Distribution(g, 0.0; method)
+                sf = bslLD.ScalarField(ones(length.((g.xaxes..., g.vaxes...))...))
+                NV = length(g.vaxes)
+                dist = bslLD.DistributionGridImpl{2,NV,bslLD.Cart,typeof(sf)}(sf)
+                sp = bslLD.Species(bslLD.Kinetic(dist; method); q = 1.0, m = 1.0)
                 @test_throws ArgumentError bslLD.advectX!(sp, g, step_part(g, 0.01, 0, 1))
+                @test all(==(1), sp.data)
             end
         end
-        @test bslLD.Kinetic(two_v; boundary = W, method = Lagrange(4)).boundary === W
-        @test_throws ArgumentError bslLD.FullDK(
-            grid(; Bdir = 1),
-            ones(8, 4);
-            T_e = 1.0,
-            boundary = W,
-        )
+        @test bslLD.Kinetic(two_v; method = Lagrange(4)) isa bslLD.Kinetic
+        @test_throws ArgumentError bslLD.FullDK(grid(; Bdir = 1), ones(8, 4); T_e = 1.0)
         # the image does not reverse v∥, and it is about the first x2 node, wherever that is
         for method in all_methods
-            sp = bslLD.Species(
-                bslLD.Kinetic(grid(; v3 = 2.0); boundary = W, method);
-                q = 1.0,
-                m = 1.0,
-            )
-            @test bslLD.advectX!(sp, grid(; v3 = 2.0), step_part(grid(), 0.01, 0, 1)) ===
-                  nothing
+            g = grid(; v3 = 2.0)
+            sp = bslLD.Species(bslLD.Kinetic(g; method); q = 1.0, m = 1.0)
+            @test bslLD.advectX!(sp, g, step_part(g, 0.01, 0, 1)) === nothing
             f = map((0.0, -0.5, 0.3)) do x2
                 g = grid(; x2)
-                s = bslLD.Species(bslLD.Kinetic(g; boundary = W, method); q = 1.0, m = 1.0)
+                s = bslLD.Species(bslLD.Kinetic(g; method); q = 1.0, m = 1.0)
                 s.data .= [2 + sin(1.3i^1.2) for i in LinearIndices(s.data)]
                 bslLD.advectX!(s, g, step_part(g, 0.1, 0, 1))
                 s.data
             end
             @test f[1] == f[2] == f[3]
         end
+    end
+
+    @testset "init_fields refuses an f without the symmetry of the walls, nx = $nx" for nx in
+                                                                                        (
+        2,
+        3,
+    )
+        gh, _ = pm_grids(nx)
+        ions = pm_species(gh, pm_ions(gh))
+        ne = bslLD.compute_density(ions.dist, gh).data
+        el(ne) =
+            bslLD.Species(bslLD.FullDK(gh, ne; T_e = 1.0, Nv = 4); q = -1.0, m = 1 / 3670)
+        init(species...) = bslLD.init_fields(species, gh, bslLD.ESChargeForm())
+        @test init(ions, el(ne)) isa bslLD.FieldSolution
+        top = maximum(ions.data)
+        for i1 in (1, size(ne, 1)), (ε, ok) in ((1e-12, true), (1e-8, false))
+            # one node of a wall: x2 and v⊥ off their own images
+            I = CartesianIndex(i1, 2, ntuple(_ -> 1, nx - 2)..., 3, 4, 5)
+            bad = pm_species(gh, copy(ions.data))
+            bad.data[I] += ε * top
+            if ok
+                @test init(bad, el(ne)) isa bslLD.FieldSolution
+            else
+                @test_throws "symmetry of the walls" init(bad, el(ne))
+            end
+        end
+        # the image reverses v⊥: symmetric in x2 alone is not enough; electrons: x2 only
+        tilted = pm_species(
+            gh,
+            ions.data .* (1 .+ 0.1 .* reshape(gh.vaxes[1], ntuple(_ -> 1, nx)..., :)),
+        )
+        @test_throws ArgumentError init(tilted, el(ne))
+        y = reshape(collect(gh.xaxes[2]), 1, :)
+        @test_throws ArgumentError init(ions, el(ne .* (1 .+ 1e-3 .* sin.(2π / 9 .* y))))
+        @test init(ions, el(ne .* (1 .+ 1e-3 .* cos.(2π / 9 .* y)))) isa bslLD.FieldSolution
+        # inside the box f is free
+        inside = pm_species(gh, copy(ions.data))
+        inside.data[2, 2, ntuple(_->1, nx-2)..., 3, 4, 5] *= 1.1
+        @test init(inside, el(ne)) isa bslLD.FieldSolution
     end
 
     @testset "extension and restriction, nx = $nx" for nx in (2, 3)
@@ -218,7 +260,7 @@ end
             c in eachindex(v)
         ]
         for m in (1, 3)
-            sp = pm_species(gh, mode(m, 0); boundary = PM_WALLS3)
+            sp = pm_species(gh, mode(m, 0))
             t = bslLD.SimulationTime(0.7, 0.7)
             bslLD.advectX!(sp, gh, t)                       # phase 0: the lab velocity is the frame velocity
             @test pm_rel(sp.data, mode(m, 0.7)) < 1e-13
@@ -290,10 +332,9 @@ end
 
     @testset "Lagrange push: wall nodes, mass, vdirs" begin
         lo, hi = [0.0, 0, -1.5, -1.5], [6.0, 5, 1.5, 1.5]
-        g = bslLD.Grid(lo, hi, [16, 6, 6, 6], 2, 1.0, 3)
+        g = bslLD.Grid(lo, hi, [16, 6, 6, 6], 2, 1.0, 3; boundary = pm_walls(2))
         function species(f)
-            boundary, method = pm_walls(2), Lagrange(8)
-            sp = bslLD.Species(bslLD.Kinetic(g; boundary, method); q = 1.0, m = 1.0)
+            sp = bslLD.Species(bslLD.Kinetic(g; method = Lagrange(8)); q = 1.0, m = 1.0)
             sp.data .= f
             return sp
         end
@@ -323,27 +364,30 @@ end
         gh, gd = pm_grids(nx; N1 = 17, Ny = 8)
         φ, n = pm_field(gh), 1 .+ 0.1 .* pm_field(gh; ph = 0.7)
         φd, nd = pm_double(φ), pm_double(n)
-        g = bslLD._es_geometry(gh, φ; boundary = PointMirror())
+        g = bslLD._es_geometry(gh, φ)
         d = bslLD._es_geometry(gd, φd)
         rst(a) = pm_restrict(a, gh)
         Eh, Ed = bslLD.es_field(φ, gh, g), bslLD.es_field(φd, gd, d)
         for a = 1:nx
             @test pm_rel(Eh[a].data, rst(Ed[a].data)) < 1e-12
         end
+        for (φ, grid, E) in ((φ, gh, Eh), (φd, gd, Ed))          # without a geometry: the walls of the grid
+            @test all(a -> bslLD.es_field(φ, grid)[a].data == E[a].data, 1:3)
+        end
         @test pm_rel(bslLD._es_project(n .* φ, g), rst(bslLD._es_project(nd .* φd, d))) <
               1e-12
         @test pm_rel(bslLD._es_perp(n, φ, g), rst(bslLD._es_perp(nd, φd, d))) < 1e-12
         nx == 3 &&
             @test pm_rel(bslLD._es_par(n, φ, g), rst(bslLD._es_par(nd, φd, d))) < 1e-12
-        ph = bslLD._pad_plan_block(n, size(n), gh, PointMirror())
+        ph = bslLD._pad_plan_block(n, size(n), gh)
         pd = bslLD._pad_plan_block(nd, size(nd), gd)
         @test pm_rel(bslLD._es_exb(n, φ, ph), rst(bslLD._es_exb(nd, φd, pd))) < 1e-12
         # the solve: electrons on a fixed background, and with Boltzmann ions
         L = pm_lengths(gh)[1]
         n0(g) = 1 .+ 0.1 .* cos.(π .* collect(g.xaxes[1]) ./ L)
         for adi in (false, true)
-            function solve(grid, ne, boundary)
-                m = bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4, boundary)
+            function solve(grid, ne)
+                m = bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 4)
                 el = bslLD.Species(m; q = -1.0, m = 1 / 3670)
                 kw =
                     adi ? (; adiabatic = (n = n0(grid), T = 1 .+ 0 .* n0(grid))) :
@@ -352,7 +396,7 @@ end
                 return bslLD.init_fields((el,), grid, solver)
             end
             ne = n0(gh) .* (1 .+ 1e-3 .* pm_field(gh; ph = 0.2))
-            sh, sd = solve(gh, ne, pm_walls(nx)), solve(gd, pm_double(ne), Periodic())
+            sh, sd = solve(gh, ne), solve(gd, pm_double(ne))
             @test size(sh.phi.data) == size(ne)
             @test pm_rel(sh.phi.data, rst(sd.phi.data)) < 1e-9
             for a = 1:nx
@@ -366,15 +410,12 @@ end
         n, φ = 1 .+ 0.2 .* pm_field(gh), pm_field(gh; ph = 0.7)
         T(x) = 1 + 0.2cos(π * x / pm_lengths(gh)[1])
         t = bslLD.SimulationTime(0.3, 0.3)
-        el(grid, n, boundary; kw...) = bslLD.Species(
-            bslLD.FullDK(grid, n; T_e = T, Nv = 9, boundary, kw...);
-            q = -1.0,
-            m = 1.0,
-        )
+        el(grid, n; kw...) =
+            bslLD.Species(bslLD.FullDK(grid, n; T_e = T, Nv = 9, kw...); q = -1.0, m = 1.0)
         for chunks in (1, 4)
             dealias = bslLD.Padded(; chunks)
-            eh = el(gh, n, pm_walls(nx); dealias)
-            ed = el(gd, pm_double(n), Periodic(); dealias)
+            eh = el(gh, n; dealias)
+            ed = el(gd, pm_double(n); dealias)
             F0 = copy(eh.data)
             @test pm_rel(F0, pm_restrict(ed.data, gh)) < 1e-15
             bslLD.advectExB!(eh, gh, t, bslLD.ScalarField(φ))
@@ -382,12 +423,13 @@ end
             @test pm_rel(eh.data, pm_restrict(ed.data, gh)) < 1e-13
             @test pm_rel(eh.data, F0) > 1e-3
         end
-        # refused with walls: the collocation bracket, and the bracket of a full-orbit species
-        eh, ions, Φ = el(gh, n, pm_walls(nx)), pm_pair(gh, gd)[1], bslLD.ScalarField(φ)
+        # refused with walls: the collocation bracket, and the bracket of a full-orbit species or a bare distribution
+        eh, ions, Φ = el(gh, n), pm_pair(gh, gd)[1], bslLD.ScalarField(φ)
         dealias = bslLD.Collocation()
         @test_throws ArgumentError bslLD.exb_rk4!(eh, Φ, eh.grid, 0.3; dealias)
         @test_throws ArgumentError bslLD.exb_bracket(eh, Φ, eh.grid)
         @test_throws ArgumentError bslLD.exb_rk4!(ions, Φ, gh, 0.3)
+        @test_throws ArgumentError bslLD.exb_rk4!(eh.dist, Φ, eh.grid, 0.3)
     end
 
     @testset "moment predictor and Jacobian = the doubled box, nx = $nx" for nx in (2, 3)
@@ -395,7 +437,7 @@ end
         sh, sd = pm_pair(gh, gd)
         φ = 0.05 .* pm_field(gh)
         t = bslLD.SimulationTime(0.25, 0.25; phase = 0.3)
-        g = bslLD._es_geometry(gh, φ; boundary = PointMirror())
+        g = bslLD._es_geometry(gh, φ)
         d = bslLD._es_geometry(gd, pm_double(φ))
         Eh, Ed = bslLD.es_field(φ, gh, g), bslLD.es_field(pm_double(φ), gd, d)
         δ = pm_field(gh; ph = 1.1)
@@ -433,7 +475,6 @@ end
             walls ? ne : pm_double(ne);
             T_e = x -> 1 + 0.2cos(π * x / pm_lengths(gh)[1]),
             Nv = 15,
-            boundary = walls ? pm_walls(nx) : Periodic(),
             vfilter = (36, 36),
             kyfilter = (0.5, 1.0, 2),
         )
@@ -479,25 +520,34 @@ end
         end
     end
 
-    @testset "the ES step takes its boundaries from the species" begin
+    @testset "the periodic field solvers refuse a grid with walls" begin
         gh, gd = pm_grids(2)
-        n = bslLD.compute_density(pm_pair(gh, gd)[1].dist, gh).data
-        W, P = pm_walls(2), (Periodic(), Periodic())
-        el(b) = bslLD.Species(
-            bslLD.FullDK(gh, n; T_e = 1.0, Nv = 4, boundary = b);
-            q = -1.0,
-            m = 1 / 3670,
+        ρ(g) = bslLD.ScalarField(ones(Tuple(length.(g.xaxes))))
+        m(g) = bslLD.Moments(ρ(g), bslLD.zero_vectorfield3(g), bslLD.zero_vectorfield3(g))
+        for solver in (bslLD.PoissonSolver(), bslLD.AdiabaticSolver())
+            # periodic with the shape and spacing of gh first: walls must not find its cached workspace
+            N1, L1 = length(gh.xaxes[1]), gh.max[1] + gh.delta[1]
+            v = fill(5.0, 3)
+            gp = bslLD.Grid([0.0; 0.0; -v], [L1; 9.0; v], [N1, 6, 8, 8, 8], 2)
+            @test bslLD.solve_fields(m(gp), gp, solver) isa bslLD.FieldSolution
+            @test_throws ArgumentError bslLD.solve_fields(m(gh), gh, solver)
+        end
+        fields(g) =
+            bslLD.FieldSolution(bslLD.zero_vectorfield3(g), bslLD.background_field(g))
+        for solver in (
+            bslLD.EMSolverDKNoPol(1.0, 1 / 3670),
+            bslLD.EMSolverDKPol(1.0, 1 / 3670),
+            bslLD.EMSolverVacuum(),
         )
-        ions(b; kw...) = pm_species(gh, pm_ions(gh); boundary = b, kw...)
-        init(sp...; kw...) = bslLD.init_fields(sp, gh, bslLD.ESChargeForm(; kw...))
-        @test init(ions(W), el(W)) isa bslLD.FieldSolution
-        @test_throws ArgumentError init(ions(W), el(P))
-        @test_throws ArgumentError init(ions(P), el(W))
-        # the electromagnetic solvers are periodic
-        em = bslLD.EMSolverDKNoPol(1.0, 1 / 3670)
-        @test bslLD.init_fields((ions(P), el(P)), gh, em) isa bslLD.FieldSolution
-        for sp in (ions(W), el(W))
-            @test_throws ArgumentError bslLD.init_fields((sp,), gh, em)
+            @test bslLD.init_fields((), gd, solver) isa bslLD.FieldSolution
+            @test_throws ArgumentError bslLD.init_fields((), gh, solver)
+            @test_throws ArgumentError bslLD.solve_fields!(
+                fields(gh),
+                m(gh),
+                gh,
+                solver,
+                0.1,
+            )
         end
     end
 end

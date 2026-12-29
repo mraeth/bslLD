@@ -28,6 +28,7 @@ function _make_adiabatic_workspace(rho::ScalarField, grid::Grid)
 end
 
 function _get_adiabatic_workspace(rho::ScalarField, grid::Grid)
+    _check_periodic(grid, "AdiabaticSolver")
     ndims_x = spatial_ndims(grid)
     key = (
         :adiabatic,
@@ -69,6 +70,7 @@ function _make_poisson_workspace(rho::ScalarField, grid::Grid)
 end
 
 function _get_poisson_workspace(rho::ScalarField, grid::Grid, factor::AbstractFloat)
+    _check_periodic(grid, "PoissonSolver")
     ndims_x = spatial_ndims(grid)
     key = (
         :poisson,

@@ -35,7 +35,7 @@ adi_el(grid, ne) =
         )
         sol = bslLD.init_fields((el,), grid, solver)
         φ = sol.phi.data
-        g = bslLD._es_geometry(grid, φ, solver, bslLD.Periodic())
+        g = bslLD._es_geometry(grid, φ, solver)
         cp = el.m / grid.b0^2
         nd = bslLD._species_density(el, grid)
         res = -nd .+ n0 .- (n0 ./ T) .* φ .+ cp .* bslLD._es_perp(nd, φ, g)

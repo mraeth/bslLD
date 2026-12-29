@@ -73,6 +73,7 @@ function _make_em_dk_pol_workspace(
 end
 
 function _get_em_dk_pol_workspace(sol::FieldSolution, grid::Grid, solver::EMSolverDKPol)
+    _check_periodic(grid, "EMSolverDKPol")
     arr = sol.E[1].data
     ndims_x = spatial_ndims(grid)
     ncomp = ncomponents(sol.E)
@@ -339,6 +340,7 @@ function _get_em_dk_no_pol_workspace(
     grid::Grid,
     solver::EMSolverDKNoPol,
 )
+    _check_periodic(grid, "EMSolverDKNoPol")
     arr = sol.E[1].data
     ndims_x = spatial_ndims(grid)
     ncomp = ncomponents(sol.E)

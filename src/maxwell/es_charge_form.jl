@@ -19,7 +19,7 @@
 # k∥ v_t dt ~ 1. After the step φ^{n+1} solves quasineutrality of the new state. The E×B term is the 3/2-padded
 # product, as in the push of FullDK.
 #
-# Geometry: b̂ = x̂3; all x axes periodic, or point-mirror walls along x1 (the boundaries of the species). With walls,
+# Geometry: b̂ = x̂3; all x axes periodic, or point-mirror walls along x1 (the boundaries of the grid). With walls,
 # whatever couples x1 nodes (the transforms over all x axes, the x1 matrices, the E×B product) works on the doubled box
 # (boundaries.jl); φ and the densities are even under the image, ∂1φ and ∂2φ odd. The operators with the densities n(x)
 # are applied pseudo-spectrally and solved by GMRES, preconditioned with the operators of n̄(x1), the average over x2
@@ -32,7 +32,7 @@
 Electrostatic quasineutral charge-form solve with the polarisation density of the single drift species, for
 [`step_es_charge_form!`](@ref). The defaults are the values of the nonlinear production runs.
 
-The boundaries of φ are those of the species, which must agree: periodic, or `PointMirror()` along x1.
+The boundaries of φ are those of the grid: periodic, or `PointMirror()` along x1.
 
 - `background`: a fixed charge density (array of the spatial shape), e.g. immobile ions with only a drift species.
 - `adiabatic = (n = n0, T = T)` (vectors along x1): Boltzmann ions of charge 1 that are not a species, n_i = n0 (1 − φ/T) with
@@ -108,30 +108,29 @@ struct _ESGeometry{B,WT,IK,MK,RP}
 end
 
 """
-    _es_geometry(grid, like = zeros(…); fixed_kperp0 = false, boundary = Periodic())
+    _es_geometry(grid, like = zeros(…); fixed_kperp0 = false)
 
-Geometry of the ES solve with the x1 boundary `boundary`; its backend arrays live on the backend of `like`, an array of
+Geometry of the ES solve with the boundaries of the grid; its backend arrays live on the backend of `like`, an array of
 the spatial shape.
 """
 function _es_geometry(
     grid::Grid,
     like::AbstractArray = zeros(Tuple(length.(grid.xaxes)));
     fixed_kperp0::Bool = false,
-    boundary::Union{Periodic,PointMirror} = Periodic(),
 )
+    _check_boundaries(grid)
+    boundary, walls = grid.boundary[1], has_walls(grid, 1)
     grid.Bdir == 3 || throw(ArgumentError("ESChargeForm needs b̂ = x̂3 (Bdir = 3)"))
     nx = ndims(like)
     2 <= nx <= 3 || throw(ArgumentError("ESChargeForm needs 2 or 3 spatial axes, got $nx"))
     weight = ones(size(like, 1))
-    boundary isa PointMirror && (weight[[1, end]] .= 1 / 2)
-    L1 =
-        boundary isa PointMirror ? 2 * (size(like, 1) - 1) * grid.delta[1] :
-        grid.max[1] - grid.min[1]
+    walls && (weight[[1, end]] .= 1 / 2)
+    L1 = (walls ? 2 : 1) * (grid.max[1] - grid.min[1])
     like = similar(like, _x1_dims(like, boundary))
     N = size(like)
     iseven(N[1]) ||
         throw(ArgumentError("the x1 axis needs an even number of nodes, got $(N[1])"))
-    kh = [_to_host(spectral_wavenumbers(like, grid, d)) for d = 1:nx]
+    kh = [_to_host(spectral_wavenumbers(like, grid.delta[d], d)) for d = 1:nx]
     ik =
         ntuple(d -> _on(like, reshape(im .* kh[d], ntuple(i -> i == d ? N[d] : 1, nx))), nx)
     nyquist(J, d) = iseven(N[d]) && J[d] == N[d] ÷ 2 + 1
@@ -162,25 +161,19 @@ function _es_geometry(
     )
 end
 
-# The geometry of a solver, kept in its cache; `boundary` as from `_es_boundary`.
-function _es_geometry(grid::Grid, like::AbstractArray, solver::ESChargeForm, boundary)
-    key = (:geometry, typeof(like), size(like), Tuple(grid.min), Tuple(grid.max), boundary)
-    return get!(solver.cache, key) do
-        _es_geometry(grid, like; fixed_kperp0 = solver.adiabatic !== nothing, boundary)
-    end
-end
-
-# The x1 boundary of the solve, from the species: they must agree. A model without boundaries (a fluid) is periodic.
-_model_boundary(sp, nx) =
-    hasproperty(getfield(sp, :model), :boundary) ? sp.boundary : ntuple(_ -> Periodic(), nx)
-function _es_boundary(species, grid::Grid)
-    bs = map(sp -> _model_boundary(sp, length(grid.xaxes)), collect(species))
-    allequal(bs) || throw(
-        ArgumentError(
-            "the species of an ES step need the same boundaries, got $(join(bs, ", "))",
-        ),
+# The geometry of a solver, kept in its cache.
+function _es_geometry(grid::Grid, like::AbstractArray, solver::ESChargeForm)
+    key = (
+        :geometry,
+        typeof(like),
+        size(like),
+        Tuple(grid.min),
+        Tuple(grid.max),
+        grid.boundary,
     )
-    return first(bs)[1]
+    return get!(solver.cache, key) do
+        _es_geometry(grid, like; fixed_kperp0 = solver.adiabatic !== nothing)
+    end
 end
 
 # Periodic spectral differentiation matrix on N nodes (N even) of a period L.
@@ -216,8 +209,12 @@ _es_mean_x(a, g::_ESGeometry) = vec(sum(a; dims = 2:g.nx)) ./ prod(size(a)[2:g.n
 
 _es_project(a, g::_ESGeometry) = _es_ifftx(g.mask .* _es_fftx(a, g), g)
 
-# E = −∇φ, three components, with the boundary of the geometry `g`.
-function es_field(φ::AbstractArray, grid::Grid, g::_ESGeometry)
+"""
+    es_field(φ, grid)
+
+E = −∇φ of an array `φ` of the spatial shape: three components, with the boundaries of the grid, on the backend of `φ`.
+"""
+function es_field(φ::AbstractArray, grid::Grid, g::_ESGeometry = _es_geometry(grid, φ))
     φ̂ = _es_fftx(φ, g)
     return VectorField([
         ScalarField(d <= g.nx ? _es_ifftx(-g.ik[d] .* φ̂, g) : zero(φ)) for d = 1:3
@@ -393,7 +390,7 @@ function _es_full_operators(species, grid, solver::ESChargeForm, g::_ESGeometry,
         _on(g.mask, reshape(reduce(hcat, Gs), N1, 1, :))
     end
     stream(y, G) = G === nothing ? y : _es_ifft(G .* _es_fft(y, g), g)
-    pad = _pad_plan_block(ns[1], size(ns[1]), grid, g.boundary)
+    pad = _pad_plan_block(ns[1], size(ns[1]), grid)
     function A(φ, lin)
         y = zero(φ)
         for (sp, n, G, J) in zip(species, ns, G, lin)
@@ -474,7 +471,7 @@ function es_quasineutral_phi!(
     iters = nothing,
     charge = map(sp -> _charge_density(sp, grid), species),
 )
-    g = _es_geometry(grid, sol.phi.data, solver, _es_boundary(species, grid))
+    g = _es_geometry(grid, sol.phi.data, solver)
     rhs = .-(sum(charge) .+ _fixed_charge(solver, g))
     key = (size(rhs), g.boundary)
     W = _es_reuse!(solver, :quasineutrality, key, solver.precondition_every) do
@@ -496,9 +493,14 @@ end
 
 The fields at the start of a run, on the active backend. `ESChargeForm`: φ and E = −∇φ from quasineutrality of `species`
 ([`es_quasineutral_phi!`](@ref)); a solver used before is ready for the new state. Electromagnetic solvers (`EMSolverDKPol`,
-`EMSolverDKNoPol`, `EMSolverVacuum`): the given initial `E` and `B`; the species must be periodic, as these solvers are.
+`EMSolverDKNoPol`, `EMSolverVacuum`): the given initial `E` and `B`; the grid must be periodic, as these solvers are.
+
+On a grid with walls the distributions must have the symmetry of the walls, f(x_w, x2, v⊥) = f(x_w, −x2, −v⊥); a violation
+above 1e-10 of max f is an error. An initial perturbation is symmetric if it vanishes on the walls, and a kinetic
+equilibrium if its profiles are continued evenly beyond them.
 """
 function init_fields(species, grid::Grid, solver::ESChargeForm; B = background_field(grid))
+    has_walls(grid, 1) && foreach(sp -> _check_wall_symmetry(sp, grid), species)
     delete!(solver.cache, :ahead)
     return es_quasineutral_phi!(
         FieldSolution(zero_vectorfield3(grid), B),
@@ -514,11 +516,29 @@ function init_fields(
     E = zero_vectorfield3(grid),
     B = background_field(grid),
 )
-    for sp in species, b in _model_boundary(sp, length(grid.xaxes))
-        b isa Periodic ||
-            throw(ArgumentError("$(nameof(typeof(solver))) is periodic, a species has $b"))
-    end
+    _check_periodic(grid, nameof(typeof(solver)))
     return FieldSolution(E, B)
+end
+
+# A wall is its own image: the check that f(x_w, x2, v⊥) = f(x_w, −x2, −v⊥) on both walls, on host copies of the two
+# planes. Species without a distribution are not checked.
+_check_wall_symmetry(sp, grid) = nothing
+function _check_wall_symmetry(sp::DistSpecies, grid)
+    f, NX = sp.data, length(grid.xaxes)
+    perp = is_drift(sp) ? () : NX .+ Tuple(filter(_is_perp, 1:length(grid.vaxes)))
+    asymmetry = maximum((1, size(f, 1))) do i
+        p = Array(f[i:i, ntuple(_->Colon(), ndims(f)-1)...])
+        image = reverse(circshift(reverse(p; dims = 2), (0, 1)); dims = perp)
+        maximum(abs, p .- image)
+    end
+    top = maximum(abs, f)
+    asymmetry <= 1e-10 * top || throw(
+        ArgumentError(
+            "f of the species with q = $(sp.q), m = $(sp.m) does not have the symmetry of the walls: f(x_w, x2, v⊥) and " *
+            "f(x_w, −x2, −v⊥) differ by $(asymmetry / top) of max f",
+        ),
+    )
+    return nothing
 end
 
 # --- Step ----------------------------------------------------------------------------------------------------------------
@@ -599,7 +619,7 @@ function step_es_charge_form!(
     dt = simTime.dt
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
-    g = _es_geometry(grid, sol.phi.data, solver, _es_boundary(species, grid))
+    g = _es_geometry(grid, sol.phi.data, solver)
     ahead = pop!(solver.cache, :ahead, nothing)
     foreach(sp -> _free_start!(sp, grid, simTime, ahead), species)
 

@@ -261,7 +261,7 @@ _check_chunks(T, chunks) =
 Backward-semi-Lagrangian shift by centred Lagrange interpolation of even
 stencil width `W`. The width is a dispatch parameter, so each `W` compiles to
 its own fully unrolled kernel. `W` must be even and at least 2. It works with every
-boundary of the species (`Periodic()`, `PointMirror()`).
+boundary of the grid (`Periodic()`, `PointMirror()`).
 """
 struct Lagrange{W}
     function Lagrange{W}() where {W}
@@ -1004,7 +1004,7 @@ function _advect!(f, plan, method::Lagrange, bcs, contexts, _axes; tiled::Bool =
     return nothing
 end
 
-# `method` along the axes `dirs`, each with its boundary of the species.
+# `method` along the axes `dirs`, each with its boundary of the grid.
 function _advect_x!(
     sp::DistSpecies,
     grid::CartGrid,
@@ -1016,12 +1016,12 @@ function _advect_x!(
     NX = length(grid.xaxes)
     all(in(1:NX), dirs) || throw(ArgumentError("advectX! direction $dirs out of 1:$NX"))
     _check_vdirs(grid, vdirs)
-    bcs = map(d -> sp.boundary[d], dirs)
+    bcs = map(d -> grid.boundary[d], dirs)
     if method isa Fourier && any(b -> b isa PointMirror, bcs)
         _fused_advect_x!(sp, grid, (simTime,); vdirs, dirs)
         return nothing
     end
-    _check_walls(grid, sp.boundary, method, dirs, vdirs)
+    _check_walls(grid, method, dirs, vdirs)
     plan = _get_plan(sp.dist, grid)
     contexts = map(dir -> _x_context(sp, grid, simTime, dir, plan, vdirs), dirs)
     foreach(
@@ -1060,7 +1060,7 @@ end
 
 Streaming in x and kick by `E` in v, over `simTime.fraction_dt * simTime.dt` at the gyro-phase `simTime.phase`; the parts of a
 splitting step come from [`substep`](@ref) (`simTime` itself is the whole step at the phase of its start, first order with
-gyration). The boundaries of the x axes are those of the model (`boundary` of [`Kinetic`](@ref)); v is periodic.
+gyration). The boundaries of the x axes are those of the grid; v is periodic.
 Without `dir` all axes are advected; for `Fourier` and two or more x axes this is one FFT over all of them
 (advectorFused.jl), equal to the sweeps along each axis to round-off (`chunks` has no effect there). A `FullDK` species takes
 neither `dir` nor keywords.

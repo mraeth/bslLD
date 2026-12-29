@@ -1,12 +1,13 @@
 # Shared kinetic test setup, on the active backend: periodic grids with B along x3, a full-band f, and E and φ with
 # structure in x.
-kinetic_grid(N, nx) = bslLD.Grid(
+kinetic_grid(N, nx; kw...) = bslLD.Grid(
     [zeros(nx); fill(-4.0, length(N) - nx)],
     [[2π, 3.0, 5.0][1:nx]; fill(4.0, length(N) - nx)],
     N,
     nx,
     1.0,
-    3,
+    3;
+    kw...,
 )
 kinetic_grids() = (kinetic_grid([12, 6, 9, 8, 7], 2), kinetic_grid([8, 6, 5, 9, 8, 7], 3))
 
