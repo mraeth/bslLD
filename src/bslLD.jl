@@ -75,7 +75,6 @@ using PlasmaCore:
     Spectral,
     AbstractBoundary,
     Periodic,
-    Mirror,
     div,
     curl,
     spatial_ndims,

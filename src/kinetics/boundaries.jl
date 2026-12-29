@@ -1,5 +1,5 @@
 # Boundary conditions of the x axes. A model carries one per x direction (`sp.boundary[dir]`), and every operation along
-# x takes it from there. `Periodic()` and `Mirror()` are PlasmaCore's (documented in advectorCart.jl).
+# x takes it from there. `Periodic()` is PlasmaCore's (documented in advectorCart.jl).
 #
 # With `PointMirror()` along x1 all arrays hold the half box [x_1, x_N1] (walls on the first and last node). An
 # operation that couples x1 nodes extends its input to the doubled periodic box (2N1 − 2 nodes), works there and
@@ -17,9 +17,9 @@ periodic box of twice the length: density and potential are even under the image
 currents odd.
 
 For x1 only, with all other directions periodic: `boundary = (PointMirror(), Periodic(), Periodic())` of
-[`Kinetic`](@ref) and [`FullDK`](@ref). The grid has the walls on its end nodes (`etaMax = L + Δx`, as for `Mirror()`),
-b̂ = x̂3, and v⊥ axes symmetric about zero. x2 is reflected about its first node (−x2 on an axis that starts at 0 or at
-−L2/2). The two wall nodes are their own images, so in sums over x1 they have weight 1/2.
+[`Kinetic`](@ref) and [`FullDK`](@ref). The grid has the walls on its end nodes (`etaMax = L + Δx`; README, "Grid with
+walls"), b̂ = x̂3, and v⊥ axes symmetric about zero. x2 is reflected about its first node (−x2 on an axis that starts at
+0 or at −L2/2). The two wall nodes are their own images, so in sums over x1 they have weight 1/2.
 Free streaming is exact with `Fourier()` (three velocity axes, the last one along b̂); `Lagrange(W)` interpolates.
 """
 struct PointMirror <: AbstractBoundary end
@@ -29,9 +29,9 @@ function _x_boundaries(boundary, NX)
     b =
         boundary isa Union{Tuple,AbstractVector} ? Tuple(boundary) :
         ntuple(_ -> boundary, NX)
-    length(b) == NX && all(a -> a isa Union{Periodic,Mirror,PointMirror}, b) || throw(
+    length(b) == NX && all(a -> a isa Union{Periodic,PointMirror}, b) || throw(
         ArgumentError(
-            "boundary = $boundary: need Periodic(), Mirror() or PointMirror() for each of the $NX x directions",
+            "boundary = $boundary: need Periodic() or PointMirror() for each of the $NX x directions",
         ),
     )
     if any(a -> a isa PointMirror, b)
@@ -45,10 +45,8 @@ function _x_boundaries(boundary, NX)
     return b
 end
 
-_check_mirror_method(boundary, method) =
-    any(b -> b isa Mirror, boundary) &&
-    method isa Fourier &&
-    throw(ArgumentError("Mirror() boundaries need method = Lagrange(W)"))
+# Whether a velocity axis of physical direction `vdir` is a v⊥ axis, which the image reverses (b̂ = x̂3).
+@inline _is_perp(vdir) = vdir != 3
 
 # The checks of the walls in `boundary` against the grid and the method, for free streaming along the x axes `dirs` with
 # the velocity directions `vdirs`: at the construction of a model on a grid, and before a push changes f.
@@ -59,37 +57,29 @@ function _check_walls(
     dirs = 1:length(grid.xaxes),
     vdirs = ntuple(identity, length(grid.vaxes)),
 )
-    all(b -> b isa Periodic, boundary) && return nothing
+    boundary[1] isa PointMirror || return nothing
     grid isa CartGrid || throw(ArgumentError("walls need a Cartesian grid"))
-    if boundary[1] isa PointMirror
-        grid.Bdir == 3 || throw(ArgumentError("PointMirror() needs b̂ = x̂3 (Bdir = 3)"))
-        length(grid.xaxes[1]) >= 3 ||
-            throw(ArgumentError("PointMirror() needs at least 3 x1 nodes"))
+    grid.Bdir == 3 || throw(ArgumentError("PointMirror() needs b̂ = x̂3 (Bdir = 3)"))
+    length(grid.xaxes[1]) >= 3 ||
+        throw(ArgumentError("PointMirror() needs at least 3 x1 nodes"))
+    1 in dirs || return nothing
+    if method isa Fourier                           # the pairs (v⊥, −v⊥) lie in one slice of the fused push
+        length(vdirs) == 3 && vdirs[3] == 3 || throw(
+            ArgumentError(
+                "PointMirror() with Fourier() needs three velocity axes, the last one along b̂",
+            ),
+        )
+    else
+        _check_stencil(grid, stencil_order(method))
     end
-    for dir in dirs
-        boundary[dir] isa Periodic && continue
-        _check_mirror_method(boundary[dir:dir], method)
-        if method isa Fourier                       # the pairs (v⊥, −v⊥) lie in one slice of the fused push
-            length(vdirs) == 3 && vdirs[3] == 3 || throw(
-                ArgumentError(
-                    "PointMirror() with Fourier() needs three velocity axes, the last one along b̂",
-                ),
-            )
-        else
-            _check_stencil(grid, dir, stencil_order(method))
-        end
-        flip = _mirror_flip(grid.Bdir, dir, Val(length(vdirs)), vdirs)
-        foreach(d -> flip[d] && _check_symmetric_axis(grid, d), eachindex(flip))
-    end
+    foreach(d -> _is_perp(vdirs[d]) && _check_symmetric_axis(grid, d), eachindex(vdirs))
     return nothing
 end
 
-function _check_stencil(grid, dir, ::Val{W}) where {W}
-    n = length(grid.xaxes[dir])
+function _check_stencil(grid, ::Val{W}) where {W}
+    n = length(grid.xaxes[1])
     W ÷ 2 < n || throw(
-        ArgumentError(
-            "Lagrange half-stencil $(W ÷ 2) does not fit in axis $dir of length $n",
-        ),
+        ArgumentError("Lagrange half-stencil $(W ÷ 2) does not fit in x1 of length $n"),
     )
 end
 
@@ -98,7 +88,7 @@ function _check_symmetric_axis(grid, d)
     ax = grid.vaxes[d]
     isapprox(first(ax) + last(ax), 0, atol = 1e-12 * max(abs(first(ax)), 1)) || throw(
         ArgumentError(
-            "mirror boundaries need velocity axis $d symmetric about zero, " *
+            "PointMirror() needs velocity axis $d symmetric about zero, " *
             "got [$(first(ax)), $(last(ax))]",
         ),
     )

@@ -57,8 +57,7 @@ the rotating frame of the advectors. `Kinetic(grid)` allocates f = 0 on the
 active backend, to be filled through the species: `sp.data .= backend_array(f)`.
 
 - `boundary`: the boundary of each x direction, a tuple like `(PointMirror(), Periodic(), Periodic())`, or one for all
-  directions: `Periodic()`, [`Mirror()`](@ref Mirror) (needs `method = Lagrange(W)`) or
-  [`PointMirror()`](@ref PointMirror) (along x1 only, the others periodic).
+  directions: `Periodic()`, or walls along x1, [`PointMirror()`](@ref PointMirror), with the others periodic.
 - `method`: the default method of `advectX!` and `advectV!`, e.g. `Fourier(; chunks = 8)` or `Lagrange(W)`.
 
 `Kinetic(grid)` checks that the grid and the method support the walls (for the default `vdirs`). `Kinetic(dist)` has no
@@ -70,7 +69,6 @@ struct Kinetic{DG<:DistributionGrid,B<:Tuple,MT} <: DistributionModel
     method::MT
     function Kinetic(dist::DistributionGrid{DT,NX}, boundary, method) where {DT,NX}
         b = _x_boundaries(boundary, NX)
-        _check_mirror_method(b, method)
         return new{typeof(dist),typeof(b),typeof(method)}(dist, b, method)
     end
 end

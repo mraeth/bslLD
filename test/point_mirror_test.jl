@@ -3,7 +3,7 @@ include("fixtures.jl")
 # on the doubled box, started from the point extension (x1, x2, v⊥) → (2L − x1, −x2, −v⊥) of the half-box state: every
 # operation that couples x1 nodes, and whole steps, must give its restriction to the nodes 1 … N1.
 using Test
-using bslLD: Periodic, Mirror, PointMirror, Fourier, Lagrange
+using bslLD: Periodic, PointMirror, Fourier, Lagrange
 
 const PM_WALLS3 = (PointMirror(), Periodic(), Periodic())
 pm_rel(a, b) = maximum(abs, a .- b) / maximum(abs, b)
@@ -103,18 +103,16 @@ end
         @test K(PM_WALLS3).boundary === PM_WALLS3 && K(PM_WALLS3).method === Fourier()
         @test bslLD.backend_copy(K(PM_WALLS3)).boundary === PM_WALLS3
         @test bslLD.Species(K(PM_WALLS3); q = 1, m = 1).boundary === PM_WALLS3
-        @test K((Mirror(), P, P); method = Lagrange(4)).boundary === (Mirror(), P, P)
-        for b in
-            ((W, P), W, (P, W, P), (W, Mirror(), P), (W, P, Mirror()), (P, P, :wall), 1)
+        M = parentmodule(Periodic).Mirror()                          # PlasmaCore's specular wall is refused
+        for b in ((W, P), W, (P, W, P), (W, W, P), M, (M, P, P), (P, P, :wall), 1)
             @test_throws ArgumentError K(b; method = Lagrange(4))
         end
-        @test_throws ArgumentError K(Mirror())                       # Fourier
         g1 = bslLD.Grid([0.0, -1, -1, -1], [1.0, 1, 1, 1], [8, 4, 4, 4], 1)
         @test_throws ArgumentError bslLD.Kinetic(g1; boundary = (W,))          # no x2
         n = ones(Tuple(length.(gh.xaxes)))
         @test bslLD.FullDK(gh, n; T_e = 1.0, boundary = PM_WALLS3).boundary === PM_WALLS3
         @test bslLD.FullDK(gh, n; T_e = 1.0).boundary === (P, P, P)
-        @test_throws ArgumentError bslLD.FullDK(gh, n; T_e = 1.0, boundary = Mirror())
+        @test_throws ArgumentError bslLD.FullDK(gh, n; T_e = 1.0, boundary = M)
     end
 
     @testset "unsupported grids: an error at construction, or at the first push without a grid" begin
@@ -272,14 +270,8 @@ end
             bslLD.advectX!(sd, gd, t, dirs...)
             @test pm_rel(sh.data, pm_restrict(sd.data, gh)) < 1e-13
         end
-        # the image is at −x2: not the plain mirror
-        t = step_part(gh, 0.4, 0, 1 / 2; phase = 0.4)
-        sh, _ = pm_pair(gh, gd; method)
-        sm = pm_species(gh, sh.data; boundary = (Mirror(), pm_walls(nx)[2:end]...), method)
-        bslLD.advectX!(sh, gh, t, 1)
-        bslLD.advectX!(sm, gh, t, 1)
-        @test pm_rel(sm.data, sh.data) > 1e-5
         # the tiled sweep = the general one
+        t = step_part(gh, 0.4, 0, 1 / 2; phase = 0.4)
         sh, _ = pm_pair(gh, gd; method)
         plan = bslLD._get_plan(sh.dist, gh)
         ctx = bslLD._x_context(sh, gh, t, 1, plan)
@@ -289,9 +281,41 @@ end
         src, b = copy(sh.data), similar(sh.data)
         bslLD._lagrange_sweep!(b, src, ctx, Val(4), PointMirror(), plan, false)
         @test a == b
-        # a shift beyond the other wall is refused
-        far = step_part(gh, 6.0, 0, 1)
+        # a shift beyond the other wall is refused, before any axis is advected
+        far, before = step_part(gh, 6.0, 0, 1), copy(sh.data)
         @test_throws ArgumentError bslLD.advectX!(sh, gh, far, 1)
+        @test_throws ArgumentError bslLD.advectX!(sh, gh, far)
+        @test sh.data == before
+    end
+
+    @testset "Lagrange push: wall nodes, mass, vdirs" begin
+        lo, hi = [0.0, 0, -1.5, -1.5], [6.0, 5, 1.5, 1.5]
+        g = bslLD.Grid(lo, hi, [16, 6, 6, 6], 2, 1.0, 3)
+        function species(f)
+            boundary, method = pm_walls(2), Lagrange(8)
+            sp = bslLD.Species(bslLD.Kinetic(g; boundary, method); q = 1.0, m = 1.0)
+            sp.data .= f
+            return sp
+        end
+        rough = [2 + sin(1.3i^1.2) for i in LinearIndices(species(0.0).data)]
+        # no shift: the wall nodes are averaged with their images, the others unchanged
+        sp, still = species(rough), bslLD.SimulationTime(1.0, 1.0)
+        still.dt = 0.0                                  # (dt = 0 up front divides by zero)
+        bslLD.advectX!(sp, g, still)
+        @test pm_rel(sp.data, pm_symmetric!(copy(rough); flip = (3, 4))) < 1e-14
+        # mass is conserved with weight 1/2 on the wall nodes
+        mass(a) = sum(a) - sum(selectdim(a, 1, [1, size(a, 1)])) / 2
+        sp, t = species(rough), bslLD.SimulationTime(0.3, 0.3)
+        foreach(_ -> bslLD.advectX!(sp, g, t), 1:20)
+        @test mass(sp.data) ≈ mass(rough) rtol = 1e-13
+        # velocity axes (v1, v3) and (v3, v1): the image reverses the v⊥ axis only, whichever it is
+        a, b = species(permutedims(rough, (1, 2, 4, 3))), species(rough)
+        bslLD.advectX!(a, g, t; vdirs = (3, 1))
+        bslLD.advectX!(b, g, t; vdirs = (1, 3))
+        @test pm_rel(a.data, permutedims(b.data, (1, 2, 4, 3))) < 1e-13
+        c = species(rough)                              # the default (1, 2) reverses both
+        bslLD.advectX!(c, g, t)
+        @test pm_rel(c.data, b.data) > 1e-3
     end
 
     @testset "field operators and quasineutrality = the doubled box, nx = $nx" for nx in
@@ -469,12 +493,10 @@ end
         @test init(ions(W), el(W)) isa bslLD.FieldSolution
         @test_throws ArgumentError init(ions(W), el(P))
         @test_throws ArgumentError init(ions(P), el(W))
-        M = (Mirror(), Periodic())
-        @test_throws ArgumentError init(ions(M; method = Lagrange(4)))
         # the electromagnetic solvers are periodic
         em = bslLD.EMSolverDKNoPol(1.0, 1 / 3670)
         @test bslLD.init_fields((ions(P), el(P)), gh, em) isa bslLD.FieldSolution
-        for sp in (ions(W), el(W), ions(M; method = Lagrange(4)))
+        for sp in (ions(W), el(W))
             @test_throws ArgumentError bslLD.init_fields((sp,), gh, em)
         end
     end

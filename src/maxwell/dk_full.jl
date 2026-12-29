@@ -69,8 +69,6 @@ function FullDK(
         throw(ArgumentError("FullDK needs b̂ = x̂3 (Bdir = 3) for the E×B bracket"))
     nx = length(field_grid.xaxes)
     boundary = _x_boundaries(boundary, nx)
-    any(b -> b isa Mirror, boundary) &&
-        throw(ArgumentError("FullDK supports Periodic() and PointMirror(), not Mirror()"))
     _check_walls(field_grid, boundary, method, ())             # no streaming along x1
     size(n) == Tuple(length.(field_grid.xaxes)) || throw(
         ArgumentError(

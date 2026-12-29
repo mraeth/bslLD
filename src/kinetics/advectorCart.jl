@@ -26,7 +26,7 @@ backend_vector(values) = bslLD.backend_array(collect(values))
 # `vdirs[d]` is the physical direction of velocity axis d (default d; a drift-kinetic 1V grid
 # has `vdirs = (Bdir,)`). `rot[d]` is the entry of the gyro-phase rotation that couples the shifted direction to velocity
 # axis d; it depends only on the phase, the direction and `vdirs`, so it is computed once per context (`_x_rotation`, `_v_rotation`).
-struct XShiftContext{GT,KT,VAT,SXT,SVT,PT,VTT,EST,FT,VDT,RT}
+struct XShiftContext{GT,KT,VAT,SXT,SVT,PT,VTT,EST,VDT,RT}
     grid::GT
     k::KT
     vaxes::VAT
@@ -37,7 +37,6 @@ struct XShiftContext{GT,KT,VAT,SXT,SVT,PT,VTT,EST,FT,VDT,RT}
     delta::PT
     vth::VTT
     electric_scale::EST
-    vflip::FT  # which velocity components a mirror on this axis reverses
     vdirs::VDT
     rot::RT
 end
@@ -80,7 +79,7 @@ end
 #
 # `buffers` holds everything allocated on first use: the FFT work buffer and plans (only
 # `Fourier`), the real work buffer (only Lagrange sweeps that cannot run in place), the
-# shift/weight tables and the mirror halos. A Lagrange run with the tiled sweep therefore
+# shift/weight tables and the wall halos. A Lagrange run with the tiled sweep therefore
 # holds no copy of f, and `release_advection_buffers!` frees all of it.
 
 struct AdvectionPlan{KXT,KVT,VAT,BK}
@@ -262,7 +261,7 @@ _check_chunks(T, chunks) =
 Backward-semi-Lagrangian shift by centred Lagrange interpolation of even
 stencil width `W`. The width is a dispatch parameter, so each `W` compiles to
 its own fully unrolled kernel. `W` must be even and at least 2. It works with every
-boundary of the species (`Periodic()`, `Mirror()`, `PointMirror()`).
+boundary of the species (`Periodic()`, `PointMirror()`).
 """
 struct Lagrange{W}
     function Lagrange{W}() where {W}
@@ -285,11 +284,6 @@ Lagrange(W::Integer) = Lagrange{Int(W)}()
 @inline _line_length(ctx::XShiftContext) = ctx.sizes_x[ctx.dir]
 @inline _line_length(ctx::VShiftContext) = ctx.sizes_v[ctx.dir]
 
-@inline _line_linear_index(ctx::XShiftContext, ixs, ivs, i) =
-    index_combined_to_1d(Base.setindex(ixs, i, ctx.dir), ivs, ctx.sizes_x, ctx.sizes_v)
-@inline _line_linear_index(ctx::VShiftContext, ixs, ivs, i) =
-    index_combined_to_1d(ixs, Base.setindex(ivs, i, ctx.dir), ctx.sizes_x, ctx.sizes_v)
-
 # Linear-index stride between neighbours along the advected axis. The product of the
 # sizes before `dir` is written as a loop: slicing the tuple with a runtime length
 # allocates and does not compile for GPU kernels.
@@ -304,12 +298,6 @@ end
 @inline _line_stride(ctx::VShiftContext) =
     prod(ctx.sizes_x) * _prod_before(ctx.sizes_v, ctx.dir)
 
-# The multi-index of line `L`, with the advected coordinate set to 1.
-@inline _line_sizes(ctx::XShiftContext) =
-    (Base.setindex(ctx.sizes_x, 1, ctx.dir), ctx.sizes_v)
-@inline _line_sizes(ctx::VShiftContext) =
-    (ctx.sizes_x, Base.setindex(ctx.sizes_v, 1, ctx.dir))
-
 # --- Boundary conditions --------------------------------------------------
 
 """
@@ -319,53 +307,18 @@ Wrap the stencil around the advected axis. The default. (Defined in PlasmaCore.)
 """
 Periodic
 
-"""
-    Mirror()
-
-Specular reflection at the two end nodes of a *spatial* axis, following bsl6d
-(`105-implement-mirror-boundary-conditions`): the halo is filled by reflecting
-the interior about the boundary node while reversing the velocity components
-that the reflection flips, and the boundary node itself is symmetrised so that
-`f(x_b, v) == f(x_b, R v)`.
-
-With `B` along `grid.Bdir`, a mirror on an axis perpendicular to `B` reverses
-both gyration-plane velocities; a mirror along `B` reverses the field-aligned
-one. The reversed velocity axes must be symmetric about zero (`v[end+1-j] == -v[j]`),
-which is checked.
-
-The mirror planes sit at the first and last grid node, `x[1]` and `x[end]`.
-`Grid` excludes the upper endpoint `etaMax` of x-axes, so for walls at `0` and
-`Lx` with `N` nodes `0:Δx:Lx`, pass `etaMax = Lx + Δx` with `Δx = Lx/(N-1)`
-(README, "Grid for a mirror domain"). Needs a `Lagrange` method. Set with the `boundary` of
-[`Kinetic`](@ref). (Defined in PlasmaCore.)
-"""
-Mirror
-
-# Velocity components reversed by a mirror on spatial axis `dir`.
-@inline _mirror_flip(
-    Bdir::Int,
-    dir::Int,
-    ::Val{NV},
-    vdirs = ntuple(identity, Val(NV)),
-) where {NV} = ntuple(d -> dir == Bdir ? vdirs[d] == Bdir : vdirs[d] != Bdir, Val(NV))
-
-@inline function _flip_v(ctx, ivs::NTuple{NV,Int}) where {NV}
-    return ntuple(d -> ctx.vflip[d] ? ctx.sizes_v[d] + 1 - ivs[d] : ivs[d], Val(NV))
-end
-
 # Stencil node `i` of line `L` under `bc`, for the general sweep; `I0 + i*st` is the linear
-# index of node `i` for 1 <= i <= n. Periodic wraps. The walls read nodes outside 1:n from the
+# index of node `i` for 1 <= i <= n. Periodic wraps. `PointMirror()` reads nodes outside 1:n from the
 # halo buffer `hb[L, h]` filled by `mirror_halo_kernel!` (node 1-h at h, node n+h at H+h).
-const _Wall = Union{Mirror,PointMirror}
 @inline _sample_line(::Periodic, src, hb, L, I0, st, i, n) = @inbounds src[I0+mod1(i, n)*st]
-@inline function _sample_line(::_Wall, src, hb, L, I0, st, i, n)
+@inline function _sample_line(::PointMirror, src, hb, L, I0, st, i, n)
     i < 1 && return @inbounds hb[L, 1-i]
     i > n && return @inbounds hb[L, size(hb, 2)÷2+i-n]
     return @inbounds src[I0+i*st]
 end
 
 # General sweep, for any axis and boundary: one thread per point (coalesced access, full
-# parallelism), cell shift and weights read from the key table (see `_shift_key`), mirror
+# parallelism), cell shift and weights read from the key table (see `_shift_key`), wall
 # halo nodes from `hb` (`nothing` for periodic). Same arithmetic, in the same order, as the
 # tiled kernels, so results are bit-identical.
 @kernel function lagrange_cached_kernel!(
@@ -393,7 +346,7 @@ end
             acc += wts[m, k] * src[I0+(base+m)*st]
         end
     else
-        L = q % st + st * (q ÷ (st * n)) + 1    # line index, as enumerated by `_line_sizes`
+        L = q % st + st * (q ÷ (st * n)) + 1    # line index, as in `mirror_halo_kernel!`
         @inbounds for m = 1:W
             acc += wts[m, k] * _sample_line(bc, src, hb, L, I0, st, base + m, n)
         end
@@ -621,23 +574,22 @@ end
     end
 end
 
-# --- Mirror: reflected halos; tiles on a contiguous spatial axis -----------------------
-# A mirror halo node of a line is a node of a *different* line (velocity components
-# reversed), so the periodic wrap does not apply, and an in-place sweep must read the
-# partner line before any workgroup writes. Before every mirror sweep, a halo kernel
-# therefore symmetrises the wall nodes and copies, for every line and any stride, the `H`
-# reflected nodes on each side into a small buffer `hb[nl, 2H]`. The tile kernel then holds
-# `H + N + H` nodes per line and needs no wrap and no per-tap boundary test; the general
-# kernel reads its out-of-range taps from `hb` instead of locating the partner line per tap
-# (which made it 9-19x slower than periodic on GPU). `H = W/2 + ceil(smax)` halo nodes per
-# side cover every stencil for a cell shift of at most `smax` (a bound from the host
-# velocity grid and dt). Same arithmetic, in the same order, as the other kernels, so
-# results are bit-identical. `PointMirror()` is the same sweep with the partner line at −x2 (`_partner_ixs`).
+# --- Point-mirror walls along x1: reflected halos ---------------------------------------
+# A halo node of a line is a node of a *different* line (its partner at −x2, −v⊥), so the
+# periodic wrap does not apply, and an in-place sweep must read the partner line before any
+# workgroup writes. Before every sweep, a halo kernel therefore symmetrises the wall nodes
+# and copies, for every line, the `H` reflected nodes on each side into a small buffer
+# `hb[nl, 2H]`. The tile kernel then holds `H + N + H` nodes per line and needs no wrap and
+# no per-tap boundary test; the general kernel reads its out-of-range taps from `hb` instead
+# of locating the partner line per tap (which made it 9-19x slower than periodic on GPU).
+# `H = W/2 + ceil(smax)` halo nodes per side cover every stencil for a cell shift of at most
+# `smax` (a bound from the host velocity grid and dt). Same arithmetic, in the same order, as
+# the other kernels, so results are bit-identical.
 
-# Upper bound of the cell shift of an x-sweep at any gyro-phase, from the extent of the velocity axes that the walls
-# reverse: the shift depends on no others.
+# Upper bound of the cell shift of an x-sweep at any gyro-phase, from the extent of the v⊥ axes: the shift along
+# x1 depends on no others.
 function _mirror_shift_bound(ctx::XShiftContext)
-    v2 = sum(((ax, flip),) -> flip * maximum(abs, ax)^2, zip(ctx.grid.vaxes, ctx.vflip))
+    v2 = sum(((ax, d),) -> _is_perp(d) * maximum(abs, ax)^2, zip(ctx.grid.vaxes, ctx.vdirs))
     return abs(ctx.dt) * ctx.vth * sqrt(v2) / ctx.delta
 end
 _mirror_halo(ctx, ::Val{W}) where {W} =
@@ -653,67 +605,49 @@ function _check_wall_shift(ctx, order::Val{W}) where {W}
     )
 end
 
-@inline _partner_ixs(::Mirror, ixs, sizes_x) = ixs
-@inline _partner_ixs(::PointMirror, ixs, sizes_x) =
-    Base.setindex(ixs, _image_node(ixs[2], sizes_x[2]), 2)
+# Velocity node with the v⊥ components reversed.
+@inline _flip_v(ctx, ivs::NTuple{NV,Int}) where {NV} =
+    ntuple(d -> _is_perp(ctx.vdirs[d]) ? ctx.sizes_v[d] + 1 - ivs[d] : ivs[d], Val(NV))
 
-# One thread per pair of mirror-partner lines: line `L` and its velocity-flipped partner `P` (at −x2 for
-# a point mirror), handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
+# One thread per pair of mirror-partner lines: line `L` and its partner `P` at (−x2, −v⊥),
+# handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
 # thread touches either line. The thread first symmetrises the wall nodes of both lines,
 # f(x_b, v) <- (f(x_b, v) + f(x_b, R v)) / 2, in place, then copies the reflected nodes of
 # each line into the other's halo: left node 1-h is node min(1+h, N), right node N+h is
 # node max(N-h, 1) of the partner.
-@kernel function mirror_halo_kernel!(
-    hb,
-    src,
-    ctx,
-    bc,
-    ::Val{H},
-    ::Val{N},
-    st::Int,
-) where {H,N}
+@kernel function mirror_halo_kernel!(hb, src, ctx, ::Val{H}, ::Val{N}) where {H,N}
     L = @index(Global, Linear)
-    lsx, lsv = _line_sizes(ctx)
+    lsx, lsv = Base.setindex(ctx.sizes_x, 1, 1), ctx.sizes_v
     ixs, ivs = index_1d_to_combined(L, lsx, lsv)
     fv = _flip_v(ctx, ivs)
-    ixp = _partner_ixs(bc, ixs, ctx.sizes_x)
+    ixp = Base.setindex(ixs, _image_node(ixs[2], lsx[2]), 2)
     P = index_combined_to_1d(ixp, fv, lsx, lsv)
     if L <= P
-        A0 = _line_linear_index(ctx, ixs, ivs, 1) - st    # node j of line L at A0 + j*st
-        B0 = _line_linear_index(ctx, ixp, fv, 1) - st     # node j of line P at B0 + j*st
+        A0, B0 = (L - 1) * N, (P - 1) * N                 # node j of the lines at A0 + j, B0 + j (x1 is contiguous)
         @inbounds for i in (1, N)
-            mean = (src[A0+i*st] + src[B0+i*st]) / 2
-            src[A0+i*st] = mean
-            src[B0+i*st] = mean
+            mean = (src[A0+i] + src[B0+i]) / 2
+            src[A0+i] = mean
+            src[B0+i] = mean
         end
         @inbounds for h = 1:H
-            hb[L, h] = src[B0+min(1+h, N)*st]
-            hb[L, H+h] = src[B0+max(N-h, 1)*st]
-            hb[P, h] = src[A0+min(1+h, N)*st]
-            hb[P, H+h] = src[A0+max(N-h, 1)*st]
+            hb[L, h] = src[B0+min(1+h, N)]
+            hb[L, H+h] = src[B0+max(N-h, 1)]
+            hb[P, h] = src[A0+min(1+h, N)]
+            hb[P, H+h] = src[A0+max(N-h, 1)]
         end
     end
 end
 
 # Symmetrise the wall nodes of `src` in place and fill the reflected halo of every line, for a
-# mirror sweep (tiled or general).
-function _mirror_halo!(plan, src, ctx, order::Val{W}, bc) where {W}
+# sweep with walls (tiled or general).
+function _mirror_halo!(plan, src, ctx, order::Val{W}) where {W}
     n = _line_length(ctx)
     nl = length(src) ÷ n
     H = _mirror_halo(ctx, order)
     hb = _buffer!(plan, (:halo, H, nl)) do
         KernelAbstractions.allocate(plan.backend, eltype(src), nl, 2H)
     end
-    mirror_halo_kernel!(plan.backend)(
-        hb,
-        src,
-        ctx,
-        bc,
-        Val(H),
-        Val(n),
-        _line_stride(ctx);
-        ndrange = nl,
-    )
+    mirror_halo_kernel!(plan.backend)(hb, src, ctx, Val(H), Val(n); ndrange = nl)
     return hb
 end
 
@@ -800,16 +734,11 @@ const _SHMEM_BYTES = 48 * 1024
 _tile_fits(::Type{T}, nodes, W) where {T} =
     _TILE_LINES * ((nodes + W) * sizeof(T) + sizeof(Int)) <= _SHMEM_BYTES
 
-# Whether the sweep of `ctx` runs tiled (in place): periodic axes, or mirror x-sweeps along
-# the contiguous axis, if the tile fits.
+# Whether the sweep of `ctx` runs tiled (in place): if the tile, with the halos of a wall, fits.
 function _tiled(ctx, order::Val{W}, bc, ::Type{T}) where {W,T}
     n = _line_length(ctx)
-    W <= n || return false
-    bc isa Periodic && return _tile_fits(T, n, W)
-    return bc isa _Wall &&
-           ctx isa XShiftContext &&
-           _line_stride(ctx) == 1 &&
-           _tile_fits(T, n + 2 * _mirror_halo(ctx, order), W)
+    halo = bc isa PointMirror ? _mirror_halo(ctx, order) : 0
+    return W <= n && _tile_fits(T, n + 2 * halo, W)
 end
 
 # Shift tables: integer cell shift and W weights per key (see `_shift_key`).
@@ -833,7 +762,7 @@ function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) w
     nkeys = _shift_nkeys(ctx)
     cells, wts = _shift_tables(plan, src, ctx, order)
     lagrange_key_setup_kernel!(exec)(cells, wts, ctx, order, nxtot; ndrange = nkeys)
-    hb = bc isa _Wall ? _mirror_halo!(plan, src, ctx, order, bc) : nothing
+    hb = bc isa PointMirror ? _mirror_halo!(plan, src, ctx, order) : nothing
     if !tiled
         lagrange_cached_kernel!(exec)(
             dst,
@@ -849,7 +778,7 @@ function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) w
             nxtot;
             ndrange = length(src),
         )
-    elseif bc isa _Wall
+    elseif bc isa PointMirror
         H = size(hb, 2) ÷ 2
         lagrange_tile_mirror_kernel!(exec, _TILE_WG)(
             dst,
@@ -934,7 +863,6 @@ function _x_context(
 )
     DT = eltype(sp.dist.data)
     sizes_x, sizes_v = _cartesian_axis_sizes(grid)
-    NV = length(grid.vaxes)
     return XShiftContext(
         grid,
         plan.kx[dir],
@@ -946,7 +874,6 @@ function _x_context(
         DT(grid.delta[dir]),
         DT(thermal_velocity(sp)),
         DT(electric_acceleration_scale(sp)),
-        _mirror_flip(grid.Bdir, dir, Val(NV), vdirs),
         vdirs,
         _x_rotation(grid, dir, vdirs, gyro_angle(sp, simTime.phase), DT),
     )
@@ -1098,7 +1025,7 @@ function _advect_x!(
     plan = _get_plan(sp.dist, grid)
     contexts = map(dir -> _x_context(sp, grid, simTime, dir, plan, vdirs), dirs)
     foreach(
-        (b, ctx) -> b isa _Wall && _check_wall_shift(ctx, stencil_order(method)),
+        (b, ctx) -> b isa PointMirror && _check_wall_shift(ctx, stencil_order(method)),
         bcs,
         contexts,
     )
@@ -1147,7 +1074,7 @@ function advectX!(
 )
     NX = length(grid.xaxes)
     # one x axis: one batched sweep; the fused streaming would loop over slices
-    (method isa Fourier && NX > 1 && !any(b -> b isa Mirror, sp.boundary)) ||
+    (method isa Fourier && NX > 1) ||
         return _advect_x!(sp, grid, simTime, 1:NX, method, vdirs)
     _check_vdirs(grid, vdirs)
     _fused_advect_x!(sp, grid, (simTime,); vdirs)

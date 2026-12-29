@@ -1,5 +1,5 @@
 # The tiled Lagrange sweeps and the general (one thread per point) sweep must agree bit for bit,
-# and the general mirror sweep must match a plain-loop reference (to rounding: FMA on GPU).
+# and the general sweep with walls must match a plain-loop reference (to rounding: FMA on GPU).
 using Test
 import bslLD
 
@@ -12,12 +12,11 @@ import bslLD
         return f
     end
 
-    function run_sweeps(tiled, grid, nv, W, bc; vsweep = true)
+    function run_sweeps(tiled, grid, nv, W, bc; vsweep = true, xdirs = 1:length(grid.xaxes))
         simTime = bslLD.SimulationTime(0.21, 0.21)
         sp = rough!(bslLD.Distribution(grid, 0.0), 1.0)
         plan = bslLD._get_plan(sp.dist, grid)
         method = bslLD.Lagrange(W)
-        xdirs = 1:length(grid.xaxes)
         ctxs = [bslLD._x_context(sp, grid, simTime, d, plan) for d in xdirs]
         bcs = Iterators.repeated(bc)
         @test all(c -> bslLD._tiled(c, Val(W), bc, Float64), ctxs)   # the tiled path is exercised
@@ -52,54 +51,61 @@ import bslLD
         @test run_sweeps(true, grid, nv, W, bc) == run_sweeps(false, grid, nv, W, bc)
     end
 
-    @testset "mirror in x, W=$W" for W in (4, 8)
-        nx, nvx = 16, 6
-        grid = bslLD.Grid([0.0, -1.5, -1.5], [2pi, 1.5, 1.5], [nx, nvx, nvx], 1)
-        bc = bslLD.Mirror()
-        @test run_sweeps(true, grid, 2, W, bc; vsweep = false) ==
-              run_sweeps(false, grid, 2, W, bc; vsweep = false)
+    @testset "point-mirror walls, W=$W" for W in (4, 8)
+        grid = bslLD.Grid(
+            [0.0, 0.0, -1.5, -1.5],
+            [2pi, 2pi, 1.5, 1.5],
+            [16, 6, 6, 6],
+            2,
+            1.0,
+            3,
+        )
+        bc = bslLD.PointMirror()
+        run(tiled) = run_sweeps(tiled, grid, 2, W, bc; vsweep = false, xdirs = 1:1)
+        @test run(true) == run(false)
     end
 
-    # Mirror sweep in plain loops: node fold about 1 and n, reflected nodes taken from the
-    # velocity-flipped partner line; same weights and summation order as the kernels.
+    # The sweep with walls in plain loops: the wall nodes averaged with their images, node fold about 1 and n, reflected
+    # nodes taken from the partner line at (−x2, −v⊥); same weights and summation order as the kernels. Both velocity axes
+    # are perpendicular to b̂.
     function mirror_reference(src, ctx, W)
         sx, sv = ctx.sizes_x, ctx.sizes_v
-        n, dir = sx[ctx.dir], ctx.dir
+        n = sx[1]
+        image(i, j, v) = src[i, mod(1-j, sx[2])+1, (sv .+ 1 .- v)...]
+        node(i, j, v) =
+            i < 1 ? image(2 - i, j, v) :
+            i > n ? image(2n - i, j, v) :
+            i in (1, n) ? (src[i, j, v...] + image(i, j, v)) / 2 : src[i, j, v...]
         out = similar(src)
-        for p in eachindex(src)
-            ixs, ivs = bslLD.index_1d_to_combined(p, sx, sv)
-            cells, alpha = bslLD.shift_split(bslLD._shift_cells(ctx, ixs, ivs))
+        for I in CartesianIndices(src)
+            i, j, v = I[1], I[2], (I[3], I[4])
+            cells, alpha = bslLD.shift_split(bslLD._shift_cells(ctx, (i, j), v))
             w = bslLD.lagrange_weights(Val(W), alpha, eltype(src))
-            function val(i)
-                j, v =
-                    1 <= i <= n ? (i, ivs) :
-                    (i < 1 ? min(2 - i, n) : max(2n - i, 1), bslLD._flip_v(ctx, ivs))
-                src[bslLD.index_combined_to_1d(Base.setindex(ixs, j, dir), v, sx, sv)]
-            end
-            acc = zero(eltype(src))
-            for m = 1:W
-                acc += w[m] * val(ixs[dir] - cells - W ÷ 2 - 1 + m)
-            end
-            out[p] = acc
+            out[I] = sum(w[m] * node(i - cells - W ÷ 2 - 1 + m, j, v) for m = 1:W)
         end
         return out
     end
 
-    @testset "general mirror sweep against a plain-loop reference, x$dir, W=$W" for dir in
-                                                                                    (1, 2),
-        W in (4, 8)
+    @testset "general sweep with walls against a plain-loop reference, W=$W" for W in (4, 8)
         # 2D2V, shifts up to ~5 cells so that stencils reach deep into the reflected halo
-        grid = bslLD.Grid([0.0, 0.0, -1.5, -1.5], [2pi, 2pi, 1.5, 1.5], [14, 12, 6, 6], 2)
+        grid = bslLD.Grid(
+            [0.0, 0.0, -1.5, -1.5],
+            [2pi, 2pi, 1.5, 1.5],
+            [14, 12, 6, 6],
+            2,
+            1.0,
+            3,
+        )
         sp = rough!(bslLD.Distribution(grid, 0.0), 2.0)
         plan = bslLD._get_plan(sp.dist, grid)
-        ctx = bslLD._x_context(sp, grid, bslLD.SimulationTime(1.2, 1.2), dir, plan)
+        ctx = bslLD._x_context(sp, grid, bslLD.SimulationTime(1.2, 1.2), 1, plan)
         @test bslLD._mirror_shift_bound(ctx) > 3
-        src = copy(sp.data)
-        dst = similar(src)
-        bslLD._lagrange_sweep!(dst, src, ctx, Val(W), bslLD.Mirror(), plan, false)
         # host reference; on GPU backends FMA contraction changes the last bit, so compare with
         # a tolerance (a wrong halo node would give O(1) differences, the sweep changes f by ~1)
-        ref = mirror_reference(Array(src), bslLD.Adapt.adapt(Array, ctx), W)   # host copies
+        ref = mirror_reference(Array(sp.data), bslLD.Adapt.adapt(Array, ctx), W)   # host copies
+        src = copy(sp.data)
+        dst = similar(src)
+        bslLD._lagrange_sweep!(dst, src, ctx, Val(W), bslLD.PointMirror(), plan, false)
         @test isapprox(Array(dst), ref; rtol = 1e-13)
     end
 

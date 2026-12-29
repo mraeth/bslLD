@@ -8,7 +8,7 @@ This package is a testing ground for numerical methods intended for [BSL6D](http
 
 - **Grid systems**: Cartesian and polar coordinate support
 - **Distribution functions**: 1D1v, 1D2v, and 2D2v phase-space configurations
-- **Advection**: Fourier (default) or arbitrary-order Lagrange interpolation, selected per call via `method = Lagrange(W)`, with periodic, mirror (specular wall) or point-mirror boundaries; polar advection uses splines (Dierckx)
+- **Advection**: Fourier (default) or arbitrary-order Lagrange interpolation, selected per call via `method = Lagrange(W)`, with periodic or point-mirror boundaries; polar advection uses splines (Dierckx)
 - **Field solvers**: electrostatic (Poisson), Darwin/hybrid-kinetic (DK), and vacuum Maxwell — see [Field Solvers](#field-solvers) below
 - **Optional GPU acceleration**: KernelAbstractions-based kernels, switchable at runtime via a CUDA weak dependency
 
@@ -82,7 +82,7 @@ to the sweeps along each axis to round-off, faster, and with a buffer of one sli
 - `Fourier(; chunks = 1)` (default): spectral shift, exact for periodic data. `chunks = n` runs each sweep on at most `n`
   chunks along the longest other axis of the same kind, with a complex work buffer of one chunk instead of the size of `f` (two copies of
   `f` less at `n = 8`, somewhat slower on small arrays); the result is the same to round-off.
-- `Lagrange(W)`: centred Lagrange stencil of even width `W ≥ 2`; required for `Mirror()` boundaries.
+- `Lagrange(W)`: centred Lagrange stencil of even width `W ≥ 2`.
 
 ```julia
 bslLD.advectX!(f, grid, simTime; method = bslLD.Lagrange(24))
@@ -122,22 +122,11 @@ The boundaries belong to the model: `Kinetic` and `FullDK` take `boundary`, one 
 default `Periodic()`), and every operation takes them from the species. Velocity axes are periodic.
 
 ```julia
-P, lag = bslLD.Periodic(), bslLD.Lagrange(8)
-ions = bslLD.Species(bslLD.Kinetic(grid; boundary = (bslLD.Mirror(), P), method = lag); q = 1.0, m = 1.0)   # 2 x axes
-ions = bslLD.Species(bslLD.Kinetic(grid; boundary = (bslLD.PointMirror(), P, P)); q = 1.0, m = 1.0)         # 3 x axes
+P = bslLD.Periodic()
+ions = bslLD.Species(bslLD.Kinetic(grid; boundary = (bslLD.PointMirror(), P, P)); q = 1.0, m = 1.0)   # 3 x axes
 bslLD.advectX!(ions, grid, simTime)      # all directions, each with its boundary
 bslLD.advectX!(ions, grid, simTime, 1)   # one direction
 ```
-
-`Mirror()`: a specular wall at the first and last grid node of the axis.
-
-- At the wall, particles are reflected with the velocity components the reflection reverses: with
-  `B` along `grid.Bdir`, a wall perpendicular to `B` reverses both gyration-plane velocities, a wall
-  along `B` the field-aligned one. The wall nodes are symmetrised, `f(x_b, v) == f(x_b, R v)`.
-- Mass is conserved to roundoff in the reflecting-domain norm (half weight on the two wall nodes);
-  the plain sum over grid points drifts at `O(Δx²)`.
-- `Mirror()` needs a `Lagrange` method, velocity axes symmetric about zero (those that the wall reverses), and shifts that
-  do not reach beyond the opposite wall. All three are checked.
 
 `PointMirror()`: walls at the first and last x1 node with the image `(x1, x2, v⊥) → (2x_w − x1, −x2, −v⊥)`, the rotation by
 π about the wall line around `b̂ = x̂3`.
@@ -146,36 +135,28 @@ bslLD.advectX!(ions, grid, simTime, 1)   # one direction
   the length. All arrays (f, moments, φ, E, profiles) are on the half box; the doubled box is internal.
 - On x1 only, with all other directions periodic (at least x2), `b̂ = x̂3`, and v⊥ axes symmetric about zero. x2 is
   reflected about its first node.
-- Free streaming is exact with `Fourier()` (three velocity axes). `Lagrange(W)` interpolates.
+- Free streaming is exact with `Fourier()` (three velocity axes). `Lagrange(W)` interpolates; its shifts must not reach
+  beyond the opposite wall (checked).
 - Supported by the charge-form step (below) and by `FullDK`. The other field solvers are periodic: `init_fields` refuses
   species with walls, but `solve_fields` sees only the moments, not the boundaries, and takes a half box as periodic.
 - Sums over x1 (particle numbers, energies) need weight 1/2 on the two wall nodes.
 
-Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: replace `advectX!(f, …; boundary = Mirror())` by the
-`boundary` of the model (`Kinetic(…; boundary)`, or `Distribution(…; boundary, method)`).
+Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: set the `boundary` of the model
+(`Kinetic(…; boundary)`, or `Distribution(…; boundary, method)`). The specular wall `Mirror()` is removed, in the advection
+and in `AdiabaticSolver`: across B it is not a symmetry of the magnetised dynamics for modes that vary along the wall. Walls
+along B and walls with a single x axis went with it.
 
-#### Grid for a mirror domain
+#### Grid with walls
 
 `Grid` excludes the upper bound `etaMax` from x-axes (the periodic convention) and includes it in
-v-axes. For walls (`Mirror()` or `PointMirror()`) at `0` and `Lx` on the `N` nodes `0, Δx, …, Lx`, pass `etaMax = Lx + Δx` with
+v-axes. For walls at `0` and `Lx` on the `N` nodes `0, Δx, …, Lx`, pass `etaMax = Lx + Δx` with
 `Δx = Lx/(N-1)`:
 
 ```julia
 Lx, N = 2pi, 65                         # N nodes including both walls
 dx    = Lx / (N - 1)
-grid  = bslLD.Grid([0.0, -vmax, -vmax], [Lx + dx, vmax, vmax], [N, Nv, Nv], 1)
+grid  = bslLD.Grid([0.0, 0.0, -vmax, -vmax], [Lx + dx, Ly, vmax, vmax], [N, Ny, Nv, Nv], 2, 1.0, 3)
 # grid.xaxes[1] == 0:dx:Lx; velocity axes have Nv + 1 nodes, symmetric about 0
-```
-
-#### Field solve on a mirror domain
-
-The spectral field solvers assume periodic `x`. `AdiabaticSolver` takes a boundary per spatial axis:
-`Mirror()` axes are differentiated by a centred finite difference of even `order` with ghosts
-mirrored about the walls (so `E = 0` there), `Periodic()` axes spectrally.
-
-```julia
-solver = bslLD.AdiabaticSolver((bslLD.Mirror(), bslLD.Periodic()); order = 8)   # x mirror, y periodic
-sol = bslLD.solve_fields(bslLD.Moments(rho), grid, solver)
 ```
 
 ## Field Solvers
@@ -187,7 +168,7 @@ All solvers implement the `AbstractFieldSolver` interface via `solve_fields` / `
 | Solver | Equation solved | Required moments |
 |--------|----------------|-----------------|
 | `PoissonSolver(factor=1.0)` | $-\nabla^2\phi = \text{factor}\cdot\rho$, $\mathbf{E}=-\nabla\phi$ | `rho` |
-| `AdiabaticSolver(boundaries = (); order = 8)` | $\mathbf{E} = -\nabla\rho$ (adiabatic electrons, no Poisson inversion); `Mirror()` axes by finite differences of `order` | `rho` |
+| `AdiabaticSolver()` | $\mathbf{E} = -\nabla\rho$ (adiabatic electrons, no Poisson inversion) | `rho` |
 
 Both are FFT-based and support arbitrary 1D/2D periodic domains. A 2/3-rule dealiasing filter is applied.
 
@@ -202,7 +183,7 @@ Ex  = sol.E[1]   # ScalarField
 drift-kinetic species by an X–C–X step with quasineutrality, including the polarisation density of the drift species,
 imposed at t^{n+1}. The E×B response of the drift species is in the stage operator (implicit), which removes the
 fast-wave limit on Δt. x1 may carry an arbitrary profile n₀(x1). The fields are periodic, or have point-mirror walls along x1:
-the solver takes the boundaries from the species, which must agree (`Mirror()` is refused).
+the solver takes the boundaries from the species, which must agree.
 
 ```julia
 el   = bslLD.Species(bslLD.FullDK(grid, ne; T_e = 1.0, Nv = 64); q = -1.0, m = 1 / 3670)   # RK4 E×B push, 3/2-padded

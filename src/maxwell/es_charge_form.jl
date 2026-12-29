@@ -180,9 +180,6 @@ function _es_boundary(species, grid::Grid)
             "the species of an ES step need the same boundaries, got $(join(bs, ", "))",
         ),
     )
-    any(b -> b isa Mirror, first(bs)) && throw(
-        ArgumentError("ESChargeForm supports Periodic() and PointMirror(), not Mirror()"),
-    )
     return first(bs)[1]
 end
 
