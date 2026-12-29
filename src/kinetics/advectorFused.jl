@@ -71,28 +71,37 @@ function _fused_tables(sp, grid, simTime, axes, n1, vdirs, dirs)
     end
 end
 
-# The transforms of one slice of f (nv v⊥ nodes): directly, or through the representatives on the doubled box.
+# The transforms of one slice of f (nv v⊥ nodes), the inverse with the factor `scale`: directly, or through the
+# representatives on the doubled box.
 _slice_fft!(fb, slice, ::Periodic, nv) = mul!(fb.buf, fb.fwd, slice)
 _slice_fft!(fb, slice, b::PointMirror, nv) =
     mul!(fb.buf, fb.fwd, _extend!(fb.line, slice, b, 1, nv))
-_slice_ifft!(slice, fb, ::Periodic, nv) = mul!(slice, fb.inv, fb.buf)
-function _slice_ifft!(slice, fb, ::PointMirror, nv)
+function _slice_ifft!(slice, fb, ::Periodic, nv, scale)
+    mul!(slice, fb.inv, fb.buf)
+    slice .*= scale
+end
+function _slice_ifft!(slice, fb, ::PointMirror, nv, scale)
     mul!(fb.line, fb.inv, fb.buf)
     N1, N2 = size(slice, 1), size(slice, 2)
     h, d = reshape(slice, N1, N2, :, nv),
     reshape(fb.line, size(fb.line, 1), N2, :, size(fb.line)[end])
-    _pm_restrict_pairs_kernel!(get_backend(fb.line))(h, d; ndrange = size(h))
+    _pm_restrict_pairs_kernel!(get_backend(fb.line), _POINT_WG)(
+        h,
+        d,
+        scale;
+        ndrange = size(h),
+    )
     return slice
 end
 
 # c ≤ nr from the nodes 1 … N1 of its own line, c > nr from the image half of the line of nv + 1 − c.
-@kernel function _pm_restrict_pairs_kernel!(h, @Const(d))
+@kernel function _pm_restrict_pairs_kernel!(h, @Const(d), scale)
     i, j, k, c = @index(Global, NTuple)
     if c <= size(d, 4)
-        @inbounds h[i, j, k, c] = d[i, j, k, c]
+        @inbounds h[i, j, k, c] = scale * d[i, j, k, c]
     else
         i2, j2 = _image_node(i, size(d, 1)), _image_node(j, size(d, 2))
-        @inbounds h[i, j, k, c] = d[i2, j2, k, size(h, 4)+1-c]
+        @inbounds h[i, j, k, c] = scale * d[i2, j2, k, size(h, 4)+1-c]
     end
 end
 
@@ -135,8 +144,7 @@ function _fused_advect_x!(
             fb.nhat .+= dropdims(sum(b; dims = NX + 1); dims = NX + 1)
             2nc > nv && nc < nv && (fb.nhat .-= _last_view(b, nc) ./ 2)     # v⊥ = 0, its own partner
         end
-        _slice_ifft!(slice, fb, boundary, nv)
-        slice .*= scale
+        _slice_ifft!(slice, fb, boundary, nv, scale)
     end
     length(T) == 1 && return nothing
     n = fb.dinv * fb.nhat

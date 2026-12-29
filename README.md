@@ -145,8 +145,12 @@ The spacing follows the boundary. A periodic axis has `Δx = Lx/Nx` and excludes
   equilibrium n(x1 + v2/Ω) are continued evenly beyond them. n and T need zero slope at the walls (a kink otherwise, not checked).
 - Free streaming is exact with `Fourier()` (three velocity axes). `Lagrange(W)` interpolates; its shifts must not reach
   beyond the opposite wall (checked).
-- Supported by the charge-form step (below) and by `FullDK`. The other field solvers, the E×B push of other species and the
-  spectral operators are periodic and refuse a grid with walls.
+- `Fourier()` transforms x1 on 2(N1 − 1) nodes: choose N1 − 1 with small prime factors only, e.g. N1 = 65, 129, 449 or
+  451. N1 = 450 (898 = 2 · 449) is 1.3 times slower on an H100 and 2.7 times on a CPU, and rocFFT (AMD) has given wrong
+  transforms without an error for lengths with a large prime factor.
+- Supported by the charge-form step (below) and by `FullDK`, which must be built on the grid it is used with (another one
+  is refused). The other field solvers, the E×B push of other species, `add_kappaT!`, the spectral operators and the
+  periodic finite differences refuse a grid with walls.
 - Sums over x1 (particle numbers, energies) need weight 1/2 on the two wall nodes.
 
 Since 0.6.0 `advectX!` and `advectV!` have no `boundary` keyword: set the `boundary` of the grid. The specular wall

@@ -312,17 +312,7 @@ end
             bslLD.advectX!(sd, gd, t, dirs...)
             @test pm_rel(sh.data, pm_restrict(sd.data, gh)) < 1e-13
         end
-        # the tiled sweep = the general one
-        t = step_part(gh, 0.4, 0, 1 / 2; phase = 0.4)
         sh, _ = pm_pair(gh, gd; method)
-        plan = bslLD._get_plan(sh.dist, gh)
-        ctx = bslLD._x_context(sh, gh, t, 1, plan)
-        a = copy(sh.data)
-        @test bslLD._tiled(ctx, Val(4), PointMirror(), Float64)
-        bslLD._lagrange_sweep!(a, a, ctx, Val(4), PointMirror(), plan, true)
-        src, b = copy(sh.data), similar(sh.data)
-        bslLD._lagrange_sweep!(b, src, ctx, Val(4), PointMirror(), plan, false)
-        @test a == b
         # a shift beyond the other wall is refused, before any axis is advected
         far, before = step_part(gh, 6.0, 0, 1), copy(sh.data)
         @test_throws ArgumentError bslLD.advectX!(sh, gh, far, 1)
@@ -518,6 +508,52 @@ end
             @test pm_rel(fh, fd) < 1e-12                     # 5e-14
             @test pm_rel(Fh, Fd) < 1e-12                     # 6e-14
         end
+    end
+
+    @testset "FullDK refuses a grid with other walls or x axes, nx = $nx" for nx in (2, 3)
+        gh, _ = pm_grids(nx; N1 = 10)                                # even: for the periodic grids below
+        N, v, Ls = collect(length.(gh.xaxes)), fill(5.0, 3), collect(pm_lengths(gh))
+        grid(hi, N; kw...) =
+            bslLD.Grid([zeros(nx); -v], [hi; v], [N; 8; 8; 8], nx, 1.0, 3; kw...)
+        longer = grid([2Ls[1]; Ls[2:end]], N; boundary = pm_walls(nx))
+        periodic = grid(Ls, N)
+        same_nodes = grid([Ls[1] + gh.delta[1]; Ls[2:end]], N)       # periodic, the nodes of gh
+        @test same_nodes.delta[1] ≈ gh.delta[1]
+        t, φ = bslLD.SimulationTime(0.05, 0.05), bslLD.ScalarField(pm_field(gh))
+        E = bslLD.zero_vectorfield3(gh)
+        for (own, other) in
+            ((gh, periodic), (gh, same_nodes), (gh, longer), (same_nodes, gh))
+            ions = bslLD.Species(bslLD.Kinetic(own); q = 1.0, m = 1.0)
+            ions.data .= 1.0
+            el = bslLD.Species(
+                bslLD.FullDK(own, ones(N...); T_e = 1.0, Nv = 7);
+                q = -1.0,
+                m = 1 / 3670,
+            )
+            species, solver = (ions, el), bslLD.ESChargeForm()
+            sol = bslLD.init_fields(species, own, solver)
+            f, F = copy(ions.data), copy(el.data)
+            for call in (
+                () -> bslLD.init_fields(species, other, solver),
+                () -> bslLD.step_es_charge_form!(species, sol, other, solver, t),
+                () -> bslLD.advectX!(el, other, t),
+                () -> bslLD.advectV!(el, other, t, E),
+                () -> bslLD.advectExB!(el, other, t, φ),
+                () -> bslLD.moments_at(el, other, 0),
+            )
+                @test_throws "FullDK was built on" call()
+            end
+            @test ions.data == f && el.data == F                     # refused before any push
+            @test bslLD.advectX!(el, own, t) === nothing
+        end
+    end
+
+    @testset "add_kappaT! refuses a grid with walls" begin
+        gh, gd = pm_grids(2)
+        E(g) = bslLD.zero_vectorfield3(g)
+        ions(g) = bslLD.Species(bslLD.Kinetic(g); q = 1.0, m = 1.0)
+        @test_throws ArgumentError bslLD.add_kappaT!(ions(gh), gh, 0.1, 0.1, E(gh))
+        @test bslLD.add_kappaT!(ions(gd), gd, 0.1, 0.1, E(gd)) isa bslLD.DistributionGrid
     end
 
     @testset "the periodic field solvers refuse a grid with walls" begin

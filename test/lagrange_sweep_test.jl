@@ -1,4 +1,4 @@
-# The tiled Lagrange sweeps and the general (one thread per point) sweep must agree bit for bit,
+# The tiled (periodic) Lagrange sweeps and the general (one thread per point) sweep must agree bit for bit,
 # and the general sweep with walls must match a plain-loop reference (to rounding: FMA on GPU).
 using Test
 import bslLD
@@ -12,7 +12,8 @@ import bslLD
         return f
     end
 
-    function run_sweeps(tiled, grid, nv, W, bc; vsweep = true, xdirs = 1:length(grid.xaxes))
+    function run_sweeps(tiled, grid, nv, W)
+        xdirs, bc = 1:length(grid.xaxes), bslLD.Periodic()
         simTime = bslLD.SimulationTime(0.21, 0.21)
         method = bslLD.Lagrange(W)
         sp = rough!(bslLD.Distribution(grid, 0.0; method), 1.0)
@@ -21,22 +22,12 @@ import bslLD
         bcs = Iterators.repeated(bc)
         @test all(c -> bslLD._tiled(c, Val(W), bc, Float64), ctxs)   # the tiled path is exercised
         bslLD._advect!(sp.dist, plan, method, bcs, ctxs, xdirs; tiled)
-        if vsweep
-            n = size(sp.data)[xdirs]
-            e = bslLD.VectorField([
-                0.3 .+ 0.1 .* sin.(1:prod(n)) |> x -> reshape(x, n) for _ = 1:nv
-            ])
-            vctxs = [bslLD._v_context(sp, grid, simTime, e, d, plan) for d = 1:nv]
-            bslLD._advect!(
-                sp.dist,
-                plan,
-                method,
-                bcs,
-                vctxs,
-                length(xdirs) .+ (1:nv);
-                tiled,
-            )
-        end
+        n = size(sp.data)[xdirs]
+        e = bslLD.VectorField([
+            0.3 .+ 0.1 .* sin.(1:prod(n)) |> x -> reshape(x, n) for _ = 1:nv
+        ])
+        vctxs = [bslLD._v_context(sp, grid, simTime, e, d, plan) for d = 1:nv]
+        bslLD._advect!(sp.dist, plan, method, bcs, vctxs, length(xdirs) .+ (1:nv); tiled)
         return copy(sp.data)
     end
 
@@ -47,23 +38,7 @@ import bslLD
         eta_max = vcat(fill(2pi, nx), fill(2.0, nv))
         counts = vcat(fill(12, nx), fill(10, nv))
         grid = bslLD.Grid(eta_min, eta_max, counts, nx)
-        bc = bslLD.Periodic()
-        @test run_sweeps(true, grid, nv, W, bc) == run_sweeps(false, grid, nv, W, bc)
-    end
-
-    @testset "point-mirror walls, W=$W" for W in (4, 8)
-        grid = bslLD.Grid(
-            [0.0, 0.0, -1.5, -1.5],
-            [2pi, 2pi, 1.5, 1.5],
-            [16, 6, 6, 6],
-            2,
-            1.0,
-            3;
-            boundary = (bslLD.PointMirror(), bslLD.Periodic()),
-        )
-        bc = bslLD.PointMirror()
-        run(tiled) = run_sweeps(tiled, grid, 2, W, bc; vsweep = false, xdirs = 1:1)
-        @test run(true) == run(false)
+        @test run_sweeps(true, grid, nv, W) == run_sweeps(false, grid, nv, W)
     end
 
     # The sweep with walls in plain loops: the wall nodes averaged with their images, node fold about 1 and n, reflected

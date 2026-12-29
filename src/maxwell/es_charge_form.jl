@@ -40,7 +40,7 @@ The boundaries of φ are those of the grid: periodic, or `PointMirror()` along x
 - `rtol`: relative residual of the GMRES solves (Krylov.jl).
 - `ion_response`: `:moments` predicts the density of the kinetic species from velocity moments up to `ion_moment_order`
   (one push per step), `:push` measures it by a trial push.
-- `precondition_every`: the GMRES preconditioners are rebuilt every that many steps, and when Δt, θ or the grid change.
+- `precondition_every`: the GMRES preconditioners are rebuilt every that many steps, and when Δt, θ or the x axes or boundaries of the grid change.
 """
 struct ESChargeForm{BG,AD}
     background::BG
@@ -261,7 +261,7 @@ _drift_species(species) = (
 _charge_density(sp, grid) = moments_at(sp, grid, 0)[1]
 _charge_density(sp::KineticSpecies, grid) = sp.q .* compute_density(sp.dist, grid).data
 _charge_density(sp::FullDKSpecies, grid) =
-    (md = getfield(sp, :model); sp.q .* compute_density(md.dist, md.grid).data)
+    sp.q .* compute_density(sp.dist, _model_grid(sp, grid)).data
 
 _species_density(sp, grid) = _charge_density(sp, grid) ./ sp.q
 
@@ -473,7 +473,7 @@ function es_quasineutral_phi!(
 )
     g = _es_geometry(grid, sol.phi.data, solver)
     rhs = .-(sum(charge) .+ _fixed_charge(solver, g))
-    key = (size(rhs), g.boundary)
+    key = (size(rhs), Tuple(grid.delta), g.boundary)
     W = _es_reuse!(solver, :quasineutrality, key, solver.precondition_every) do
         _es_inverses(_es_operators(species, grid, solver, g, 0).P, g)
     end
@@ -500,6 +500,7 @@ above 1e-10 of max f is an error. An initial perturbation is symmetric if it van
 equilibrium if its profiles are continued evenly beyond them.
 """
 function init_fields(species, grid::Grid, solver::ESChargeForm; B = background_field(grid))
+    foreach(sp -> _check_model_grid(sp, grid), species)
     has_walls(grid, 1) && foreach(sp -> _check_wall_symmetry(sp, grid), species)
     delete!(solver.cache, :ahead)
     return es_quasineutral_phi!(
@@ -619,12 +620,13 @@ function step_es_charge_form!(
     dt = simTime.dt
     θ = 1 / 2 + damping_rate * dt
     1 / 2 <= θ <= 1 || throw(ArgumentError("θ = 1/2 + κ dt must lie in [1/2, 1], got $θ"))
+    foreach(sp -> _check_model_grid(sp, grid), species)       # before any species is changed
     g = _es_geometry(grid, sol.phi.data, solver)
     ahead = pop!(solver.cache, :ahead, nothing)
     foreach(sp -> _free_start!(sp, grid, simTime, ahead), species)
 
     φn = copy(sol.phi.data)
-    key = (dt, θ, size(φn), g.boundary)
+    key = (dt, θ, size(φn), Tuple(grid.delta), g.boundary)
     W = _es_reuse!(solver, :stage, key, solver.precondition_every) do
         ops = _es_operators(species, grid, solver, g, dt)
         _es_inverses(ops.A .+ ops.P ./ θ, g)

@@ -308,18 +308,18 @@ Wrap the stencil around the advected axis. The default. (Defined in PlasmaCore.)
 Periodic
 
 # Stencil node `i` of line `L` under `bc`, for the general sweep; `I0 + i*st` is the linear
-# index of node `i` for 1 <= i <= n. Periodic wraps. `PointMirror()` reads nodes outside 1:n from the
-# halo buffer `hb[L, h]` filled by `mirror_halo_kernel!` (node 1-h at h, node n+h at H+h).
+# index of node `i` for 1 <= i <= n. Periodic wraps. `PointMirror()` reads the wall nodes and those beyond
+# them from the buffer `hb` of `mirror_halo_kernel!`.
 @inline _sample_line(::Periodic, src, hb, L, I0, st, i, n) = @inbounds src[I0+mod1(i, n)*st]
 @inline function _sample_line(::PointMirror, src, hb, L, I0, st, i, n)
-    i < 1 && return @inbounds hb[L, 1-i]
-    i > n && return @inbounds hb[L, size(hb, 2)÷2+i-n]
+    i <= 1 && return @inbounds hb[2-i, L]
+    i >= n && return @inbounds hb[size(hb, 1)÷2+1+i-n, L]
     return @inbounds src[I0+i*st]
 end
 
 # General sweep, for any axis and boundary: one thread per point (coalesced access, full
-# parallelism), cell shift and weights read from the key table (see `_shift_key`), wall
-# halo nodes from `hb` (`nothing` for periodic). Same arithmetic, in the same order, as the
+# parallelism), cell shift and weights read from the key table (see `_shift_key`), nodes on and
+# beyond walls from `hb` (`nothing` for periodic). Same arithmetic, in the same order, as the
 # tiled kernels, so results are bit-identical.
 @kernel function lagrange_cached_kernel!(
     dst,
@@ -341,7 +341,7 @@ end
     k = _shift_key(ctx, q, nxtot) + 1
     base = j - @inbounds(cells[k]) - W ÷ 2 - 1
     acc = zero(eltype(dst))
-    if base >= 0 && base + W <= n
+    if base >= 1 && base + W < n                # inside, without the end nodes
         @inbounds for m = 1:W
             acc += wts[m, k] * src[I0+(base+m)*st]
         end
@@ -575,16 +575,12 @@ end
 end
 
 # --- Point-mirror walls along x1: reflected halos ---------------------------------------
-# A halo node of a line is a node of a *different* line (its partner at −x2, −v⊥), so the
-# periodic wrap does not apply, and an in-place sweep must read the partner line before any
-# workgroup writes. Before every sweep, a halo kernel therefore symmetrises the wall nodes
-# and copies, for every line, the `H` reflected nodes on each side into a small buffer
-# `hb[nl, 2H]`. The tile kernel then holds `H + N + H` nodes per line and needs no wrap and
-# no per-tap boundary test; the general kernel reads its out-of-range taps from `hb` instead
-# of locating the partner line per tap (which made it 9-19x slower than periodic on GPU).
-# `H = W/2 + ceil(smax)` halo nodes per side cover every stencil for a cell shift of at most
-# `smax` (a bound from the host velocity grid and dt). Same arithmetic, in the same order, as
-# the other kernels, so results are bit-identical.
+# A node beyond a wall is a node of a *different* line (the partner at −x2, −v⊥), so the periodic
+# wrap does not apply. Before every sweep a kernel collects, for every line, the two wall nodes,
+# averaged with their images, and the `H` reflected nodes beyond each into a small buffer
+# `hb[2H + 2, nl]`; the general kernel reads its taps there instead of locating the partner line
+# per tap (which made it 9-19x slower than periodic on GPU). `H = W/2 + ceil(smax)` covers every
+# stencil for a cell shift of at most `smax` (a bound from the host velocity grid and dt).
 
 # Upper bound of the cell shift of an x-sweep at any gyro-phase, from the extent of the v⊥ axes: the shift along
 # x1 depends on no others.
@@ -609,119 +605,34 @@ end
 @inline _flip_v(ctx, ivs::NTuple{NV,Int}) where {NV} =
     ntuple(d -> _is_perp(ctx.vdirs[d]) ? ctx.sizes_v[d] + 1 - ivs[d] : ivs[d], Val(NV))
 
-# One thread per pair of mirror-partner lines: line `L` and its partner `P` at (−x2, −v⊥),
-# handled by the thread with `L <= P`. A line's halo reads only its partner, so no other
-# thread touches either line. The thread first symmetrises the wall nodes of both lines,
-# f(x_b, v) <- (f(x_b, v) + f(x_b, R v)) / 2, in place, then copies the reflected nodes of
-# each line into the other's halo: left node 1-h is node min(1+h, N), right node N+h is
-# node max(N-h, 1) of the partner.
-@kernel function mirror_halo_kernel!(hb, src, ctx, ::Val{H}, ::Val{N}) where {H,N}
+# One thread per line `L`, with the partner `P` at (−x2, −v⊥): hb[1, L] is the wall node 1,
+# (f(x_1, v) + f(x_1, R v)) / 2, and hb[1+h, L] node 1-h, which is node 1+h of the partner; hb[H+2, L] and
+# hb[H+2+h, L] are the wall node N and node N+h in the same way.
+@kernel function mirror_halo_kernel!(hb, @Const(src), ctx, ::Val{H}, ::Val{N}) where {H,N}
     L = @index(Global, Linear)
     lsx, lsv = Base.setindex(ctx.sizes_x, 1, 1), ctx.sizes_v
     ixs, ivs = index_1d_to_combined(L, lsx, lsv)
-    fv = _flip_v(ctx, ivs)
     ixp = Base.setindex(ixs, _image_node(ixs[2], lsx[2]), 2)
-    P = index_combined_to_1d(ixp, fv, lsx, lsv)
-    if L <= P
-        A0, B0 = (L - 1) * N, (P - 1) * N                 # node j of the lines at A0 + j, B0 + j (x1 is contiguous)
-        @inbounds for i in (1, N)
-            mean = (src[A0+i] + src[B0+i]) / 2
-            src[A0+i] = mean
-            src[B0+i] = mean
-        end
-        @inbounds for h = 1:H
-            hb[L, h] = src[B0+min(1+h, N)]
-            hb[L, H+h] = src[B0+max(N-h, 1)]
-            hb[P, h] = src[A0+min(1+h, N)]
-            hb[P, H+h] = src[A0+max(N-h, 1)]
-        end
+    P = index_combined_to_1d(ixp, _flip_v(ctx, ivs), lsx, lsv)
+    A0, B0 = (L - 1) * N, (P - 1) * N                     # node j of the lines at A0 + j, B0 + j (x1 is contiguous)
+    @inbounds hb[1, L] = (src[A0+1] + src[B0+1]) / 2
+    @inbounds hb[H+2, L] = (src[A0+N] + src[B0+N]) / 2
+    @inbounds for h = 1:H
+        hb[1+h, L] = src[B0+1+h]
+        hb[H+2+h, L] = src[B0+N-h]
     end
 end
 
-# Symmetrise the wall nodes of `src` in place and fill the reflected halo of every line, for a
-# sweep with walls (tiled or general).
+# The wall and halo nodes of every line of `src`, for a sweep with walls.
 function _mirror_halo!(plan, src, ctx, order::Val{W}) where {W}
     n = _line_length(ctx)
     nl = length(src) ÷ n
     H = _mirror_halo(ctx, order)
     hb = _buffer!(plan, (:halo, H, nl)) do
-        KernelAbstractions.allocate(plan.backend, eltype(src), nl, 2H)
+        KernelAbstractions.allocate(plan.backend, eltype(src), 2H + 2, nl)
     end
     mirror_halo_kernel!(plan.backend)(hb, src, ctx, Val(H), Val(n); ndrange = nl)
     return hb
-end
-
-@kernel function lagrange_tile_mirror_kernel!(
-    dst,
-    src,
-    @Const(hb),
-    @Const(cells),
-    @Const(wts),
-    ctx,
-    order::Val{W},
-    nodes::Val{N},
-    halo::Val{H0},
-    nl::Int,
-    nxtot::Int,
-) where {W,N,H0}
-    tile = @localmem eltype(dst) (_TILE_LINES * (N + 2 * H0))
-    wsh = @localmem eltype(dst) (_TILE_LINES, W)
-    csh = @localmem Int (_TILE_LINES)
-    I1 = @index(Global, Linear)
-    let lid = (I1 - 1) % _TILE_WG,
-        L0 = (I1 - 1) ÷ _TILE_WG * _TILE_LINES,
-        H = H0,
-        NT = N + 2 * H0
-
-        _tile_stage!(
-            wsh,
-            csh,
-            cells,
-            wts,
-            ctx,
-            lid,
-            nxtot,
-            c -> L0 + c < nl ? (L0 + c) * N : -1,
-            order,
-        )
-        e = lid
-        while e < _TILE_LINES * NT
-            l = e ÷ NT
-            if L0 + l < nl
-                p = e - l * NT                       # 0-based tile position; node p - H + 1
-                if p < H
-                    @inbounds tile[e+1] = hb[L0+l+1, H-p]          # node 1-h, h = H-p
-                elseif p < H + N
-                    @inbounds tile[e+1] = src[(L0+l)*N+(p-H)+1]
-                else
-                    @inbounds tile[e+1] = hb[L0+l+1, H+(p-H-N)+1]  # node N+h, h = p-H-N+1
-                end
-            end
-            e += _TILE_WG
-        end
-    end
-    @synchronize
-    I2 = @index(Global, Linear)
-    let lid = (I2 - 1) % _TILE_WG,
-        L0 = (I2 - 1) ÷ _TILE_WG * _TILE_LINES,
-        H = H0,
-        NT = N + 2 * H0                      # (locals do not survive the barrier)
-
-        e = lid
-        while e < _TILE_LINES * N
-            l = e ÷ N
-            if L0 + l < nl
-                j = e - l * N                        # 0-based node
-                c = @inbounds csh[l+1]
-                acc = zero(eltype(dst))
-                @inbounds for m = 1:W
-                    acc += wsh[l+1, m] * tile[l*NT+H+(j-c-W÷2+m)]
-                end
-                @inbounds dst[L0*N+e+1] = acc
-            end
-            e += _TILE_WG
-        end
-    end
 end
 
 # --- Sweep selection -------------------------------------------------------
@@ -734,12 +645,9 @@ const _SHMEM_BYTES = 48 * 1024
 _tile_fits(::Type{T}, nodes, W) where {T} =
     _TILE_LINES * ((nodes + W) * sizeof(T) + sizeof(Int)) <= _SHMEM_BYTES
 
-# Whether the sweep of `ctx` runs tiled (in place): if the tile, with the halos of a wall, fits.
-function _tiled(ctx, order::Val{W}, bc, ::Type{T}) where {W,T}
-    n = _line_length(ctx)
-    halo = bc isa PointMirror ? _mirror_halo(ctx, order) : 0
-    return W <= n && _tile_fits(T, n + 2 * halo, W)
-end
+# Whether the sweep of `ctx` runs tiled: if it is periodic and the tile fits.
+_tiled(ctx, ::Val{W}, bc, ::Type{T}) where {W,T} =
+    (n = _line_length(ctx); bc isa Periodic && W <= n && _tile_fits(T, n, W))
 
 # Shift tables: integer cell shift and W weights per key (see `_shift_key`).
 _shift_tables(plan, src, ctx, ::Val{W}) where {W} =
@@ -751,8 +659,7 @@ _shift_tables(plan, src, ctx, ::Val{W}) where {W} =
         )
     end
 
-# One Lagrange sweep of `src` into `dst`; `dst === src` is allowed only if `tiled`. For a wall
-# it also symmetrises the wall nodes of `src` in place (see `mirror_halo_kernel!`).
+# One Lagrange sweep of `src` into `dst`; `dst === src` is allowed only if `tiled`.
 function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) where {W}
     exec = plan.backend
     n = _line_length(ctx)
@@ -764,7 +671,7 @@ function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) w
     lagrange_key_setup_kernel!(exec)(cells, wts, ctx, order, nxtot; ndrange = nkeys)
     hb = bc isa PointMirror ? _mirror_halo!(plan, src, ctx, order) : nothing
     if !tiled
-        lagrange_cached_kernel!(exec)(
+        lagrange_cached_kernel!(exec, _POINT_WG)(
             dst,
             src,
             cells,
@@ -777,22 +684,6 @@ function _lagrange_sweep!(dst, src, ctx, order::Val{W}, bc, plan, tiled::Bool) w
             n,
             nxtot;
             ndrange = length(src),
-        )
-    elseif bc isa PointMirror
-        H = size(hb, 2) ÷ 2
-        lagrange_tile_mirror_kernel!(exec, _TILE_WG)(
-            dst,
-            src,
-            hb,
-            cells,
-            wts,
-            ctx,
-            order,
-            Val(n),
-            Val(H),
-            nl,
-            nxtot;
-            ndrange = cld(nl, _TILE_LINES) * _TILE_WG,
         )
     elseif st == 1
         lagrange_tile_contig_kernel!(exec, _TILE_WG)(
@@ -985,20 +876,17 @@ function _advect!(f, plan, m::Fourier, _bcs, contexts, axes)
     return nothing
 end
 
-# Tiled sweeps run in place; the others ping-pong between `f.data` and the plan's work
-# buffer, so at most one copy back is made at the end. `tiled = false` forces the general
+# Tiled sweeps write to `f.data`, in place if f is there; the others ping-pong between `f.data` and the
+# plan's work buffer, so at most one copy back is made at the end. `tiled = false` forces the general
 # kernel (used by the tests to check that both give bit-identical results).
 function _advect!(f, plan, method::Lagrange, bcs, contexts, _axes; tiled::Bool = true)
     order = stencil_order(method)
     src = f.data
     for (bc, ctx) in zip(bcs, contexts)
-        if tiled && _tiled(ctx, order, bc, eltype(src))
-            _lagrange_sweep!(src, src, ctx, order, bc, plan, true)
-        else
-            dst = src === f.data ? _work_buffer(plan, f) : f.data
-            _lagrange_sweep!(dst, src, ctx, order, bc, plan, false)
-            src = dst
-        end
+        tile = tiled && _tiled(ctx, order, bc, eltype(src))
+        dst = tile || src !== f.data ? f.data : _work_buffer(plan, f)
+        _lagrange_sweep!(dst, src, ctx, order, bc, plan, tile)
+        src = dst
     end
     src === f.data || copyto!(f.data, src)
     return nothing

@@ -1,11 +1,12 @@
 # Boundary conditions of the x axes. The grid carries one per x direction (`grid.boundary[dir]`), and every operation
 # along x takes it from there. `Periodic()` is PlasmaCore's.
 #
-# With `PointMirror()` along x1 all arrays hold the half box [x_1, x_N1] (walls on the first and last node). An
-# operation that couples x1 nodes extends its input to the doubled periodic box (2N1 − 2 nodes), works there and
-# restricts its result to the nodes 1 … N1: `_extended`/`_extend!` and `_half` below, which do nothing for a periodic
-# x1. On the doubled box node i ≤ N1 is half node i, node i > N1 the image of half node 2N1 − i. Pointwise operations,
-# velocity moments and transforms along x2, x3 need no extension.
+# With `PointMirror()` along x1 all arrays hold the half box [x_1, x_N1] (walls on the first and last node). The spectral
+# operations that couple x1 nodes (Fourier push, E×B bracket, field solve) extend their input to the doubled periodic box
+# (2N1 − 2 nodes), work there and restrict the result to the nodes 1 … N1: `_extended`/`_extend!` and `_half` below,
+# which do nothing for a periodic x1. The Lagrange push works on the half box, with the few image nodes its stencils
+# reach (`mirror_halo_kernel!`, advectorCart.jl). Pointwise operations, velocity moments and transforms along x2, x3 need
+# no extension. On the doubled box node i ≤ N1 is half node i, node i > N1 the image of half node 2N1 − i.
 
 """
     PointMirror()
@@ -22,6 +23,10 @@ its first node (−x2 on an axis that starts at 0 or at −L2/2). The two wall n
 x1 they have weight 1/2, and an initial f must have this symmetry there ([`init_fields`](@ref) checks it). Profiles along
 x1 need zero slope at the walls, otherwise their continuation has a kink.
 Free streaming is exact with `Fourier()` (three velocity axes, the last one along b̂); `Lagrange(W)` interpolates.
+
+The x1 transforms have the length 2(N1 − 1), so choose N1 − 1 with small prime factors only: N1 = 449 or 451, not 450
+(898 = 2 · 449: 1.3 times slower on an H100, 2.7 times on a CPU). Large prime factors have also given wrong transforms
+with rocFFT (AMD).
 """
 struct PointMirror <: AbstractBoundary end
 has_walls(::PointMirror) = true
@@ -99,10 +104,14 @@ _x1_nodes(N, ::PointMirror) = 2N - 2
 _x1_dims(a, b) = (_x1_nodes(size(a, 1), b), Base.tail(size(a))...)
 
 # Image of node j on a periodic axis of N nodes, about node 1.
-@inline _image_node(j, N) = mod(1 - j, N) + 1
+@inline _image_node(j, N) = j == 1 ? 1 : N + 2 - j
 
 _sign(s::Number, k) = s
 _sign(s, k) = @inbounds s[k]
+
+# Threads per workgroup, along x1, of the kernels with one thread per point of f: on an H100 up to 1.7 times faster than
+# the default.
+const _POINT_WG = 64
 
 # Arrays as (x1, x2, k, c): the image reverses c, the v⊥ nodes of an ion slice (−v⊥ is the reversed index); one c for
 # everything else. `s`: parity of the array, one sign or one per k. The wall nodes, their own images, are averaged.
@@ -125,7 +134,7 @@ function _extend!(d, h, ::PointMirror, s = 1, nv = 1)
     h4 = reshape(h, N1, N2, :, nv)
     d4 = reshape(d, size(d, 1), N2, size(h4, 3), :)
     be = get_backend(d)
-    _pm_extend_kernel!(be)(d4, h4, s, N1; ndrange = size(d4))
+    _pm_extend_kernel!(be, _POINT_WG)(d4, h4, s, N1; ndrange = size(d4))
     KernelAbstractions.synchronize(be)
     return d
 end

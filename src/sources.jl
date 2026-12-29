@@ -46,6 +46,7 @@ function add_kappaT!(
     exec = bslLD.backend(),
 ) where {DT,NX,NV,NXNV}
 
+    _check_periodic(grid, "add_kappaT! (a uniform temperature gradient)")
     sizes_x, sizes_v = _cartesian_axis_sizes(grid)
 
     ctx = KappaTContext(
